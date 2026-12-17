@@ -29,9 +29,9 @@ You need a game build with **renderer plugin API 1**. The standard upstream rele
 
 ## Performance
 
-CS3D adds depth during camera motion; once the camera settles, the game draws the view as usual. The plugin times its CPU and GPU renderers and uses the faster. If a leaned frame (the game's painting included) would drop below 60 fps, panning stays 2D at that zoom and size; rotations still swing.
+**With the effects off, CS3D costs next to nothing:** the game draws the view itself, and the table shows the same times as the built-in renderer. The depth effect only runs while you rotate or pan with **Lean with panning** on (the default). Then CS3D redraws the whole view each frame, which takes a few extra milliseconds on an Apple M4 Pro, still well inside a 60 fps frame (16.7 ms). On a slower machine or zoomed far out, it skips the effect and the game pans normally rather than stutter.
 
-With **Lean with panning** off, the game draws every frame itself, as built in. On (the default), CS3D draws the whole view every panning frame while the game only redraws the strip that comes into view. On an Apple M4 Pro, CS3D drew every leaning frame in both games on its GPU renderer.
+Times per frame, mean / 95th percentile:
 
 | Game | Camera | Built-in mean / p95 | CS3D mean / p95 |
 | --- | --- | ---: | ---: |
@@ -42,11 +42,7 @@ With **Lean with panning** off, the game draws every frame itself, as built in. 
 | OpenRCT2 (2560 × 1285) | Panning, Lean with panning off | 4.91 / 5.53 ms | 4.80 / 5.35 ms |
 | OpenRCT2 (2560 × 1285) | Panning, Lean with panning on | — | 9.37 / 10.25 ms |
 
-Drawing the whole 2560 × 1440 viewport every frame (`scripts/bench --whole-viewport`, world still), as the game must when it can't reuse pixels, takes (mean / p95) 6.31 / 6.67 ms built in against CS3D’s 7.47 / 8.90 ms leaning in OpenLoco, and 1.58 / 2.01 ms against 6.04 / 7.94 ms in OpenRCT2.
-
-**Method:** `scripts/bench`, release builds on macOS 27.3, simulation at normal speed, zoom level 0, scripted horizontal pan, windows as large as the display allowed, games in the background. Both renderers used the same save and camera path; each case pools three interleaved runs. Times are the game drawing its windows each frame (OpenLoco 360 frames after 180 warm-up, including the plugin's update; OpenRCT2 150 after 100, excluding it), not whole-game frame times. Still views redraw only what moved, so the mean counts only frames that redraw.
-
-Zoomed far out the game's painting alone is slow (OpenLoco at 2560 × 1415: 22 ms at zoom level 2, 33 ms at level 3), so there the view pans in 2D.
+<sub>`scripts/bench`, release builds on macOS 27.3, scripted pan at zoom level 0, three interleaved runs per row. Times are the game drawing its window, not whole-game frames. Still views redraw only what changed, so they cost almost nothing. Forcing a whole-viewport redraw every frame (`scripts/bench --whole-viewport`, 2560 × 1440) takes 6.31 / 6.67 ms built in against CS3D's 7.47 / 8.90 ms in OpenLoco, and 1.58 / 2.01 ms against 6.04 / 7.94 ms in OpenRCT2.</sub>
 
 ## Build from source
 
