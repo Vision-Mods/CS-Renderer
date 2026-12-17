@@ -1,0 +1,47 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to attach the Windows and Linux builds to (blank: build only)
+        required: false
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64, lib: cs3d_renderer.dll }
+          - { os: ubuntu-latest, name: linux-x64, lib: libcs3d_renderer.so }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Test
+        run: cargo test --release --locked
+        env:
+          CS3D_RENDERER_REQUIRE_GPU: "0"
+      - run: cargo build --release --locked
+      - name: Package
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          name="CS3D-Renderer-$version-${{ matrix.name }}"
+          mkdir "$name" && cp "target/release/${{ matrix.lib }}" LICENSE "$name/"
+          7z a "$name.zip" "$name" >/dev/null
+          echo "ASSET=$name.zip" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ env.ASSET }}
+      - name: Attach to release
+        if: inputs.release_tag != ''
+        shell: bash
+        run: gh release upload "${{ inputs.release_tag }}" "$ASSET" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}

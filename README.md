@@ -23,13 +23,13 @@ You need a game build with **renderer plugin API 1**. The standard upstream rele
 | OpenLoco | [`renderer-plugins`](https://github.com/Vision-Mods/OpenLoco/tree/renderer-plugins) | **Options → Rendering → Renderer** |
 | OpenRCT2 | [`renderer-plugins`](https://github.com/Vision-Mods/OpenRCT2/tree/renderer-plugins) | **Options → Rendering → Main view** (use a software drawing engine) |
 
-1. Download the latest zip from [Releases](https://github.com/Vision-Mods/CS3D-Renderer/releases) (signed and notarized, macOS Apple silicon), or [build it from source](#build-from-source). The plugin must match the game's CPU architecture.
-2. Unzip it. In the game, choose **Options → Rendering → Open Renderers Folder**, copy `libcs3d_renderer.dylib` (or the library you built) into that folder, and restart the game.
+1. Download the zip for your system from [Releases](https://github.com/Vision-Mods/CS3D-Renderer/releases) (macOS Apple silicon is signed and notarized; Windows and Linux x64), or [build it from source](#build-from-source). The plugin must match the game's CPU architecture.
+2. Unzip it. In the game, choose **Options → Rendering → Open Renderers Folder**, copy the library (`libcs3d_renderer.dylib`, `cs3d_renderer.dll` or `libcs3d_renderer.so`) into that folder, and restart the game.
 3. Select **CS3D Renderer** in the menu above, then rotate or pan the main view. Choose the built-in renderer again to switch back.
 
 ## Performance
 
-**With the effects off, CS3D costs next to nothing:** the game draws the view itself, and the table shows the same times as the built-in renderer. The depth effect only runs while you rotate or pan with **Lean with panning** on (the default). Then CS3D redraws the whole view each frame, which takes a few extra milliseconds on an Apple M4 Pro, still well inside a 60 fps frame (16.7 ms). On a slower machine or zoomed far out, it skips the effect and the game pans normally rather than stutter.
+**While the effects aren't visible, CS3D costs next to nothing:** the game draws the view itself, and the table shows the same times as the built-in renderer. The depth effect only runs while you rotate, or pan with **Lean with panning** on (the default). Then CS3D redraws the whole view each frame, which takes a few extra milliseconds on an Apple M4 Pro, still well inside a 60 fps frame (16.7 ms). On a slower machine or zoomed far out, it skips the effect and the game pans normally rather than stutter.
 
 Times per frame, mean / 95th percentile:
 
