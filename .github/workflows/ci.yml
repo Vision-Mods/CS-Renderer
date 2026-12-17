@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing release tag to attach the Windows and Linux builds to (blank: build only)
+        description: Existing release tag to attach the Windows and Linux builds to (blank = build only)
         required: false
 permissions:
   contents: write
