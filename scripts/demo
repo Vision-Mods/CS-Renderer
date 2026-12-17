@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Captures demo animations of the view rotating, leaning and seen in VR, as looping animated WebPs in target/demo/:
+#   scripts/demo openloco|openrct2 [--size WxH] [--fps N] [--keep] [save]
+# Builds and installs the plugin and the game (scripts/install), runs the game on the save (else the newest one in
+# the game's save folder) and lets the plugin play its demo (src/demo.rs): four rotations, a lean there and back with
+# the view held still, then the headset's view walking around the window. It saves the middle of the view (--size, default 640x360, at the game's own pixels), then
+# the game quits and img2webp (brew install webp) encodes it at --fps (default 20). The game must have CS3D Renderer
+# selected (OpenRCT2: with a software drawing engine). The game runs in the background, never taking focus. --keep
+# keeps the frames.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+game="${1:-}"
+case "$game" in
+  openloco) name=OpenLoco; exe=OpenLoco; binary=OpenLoco; saves=save; pattern='*.[sS][vV]5' ;;
+  openrct2) name=OpenRCT2; exe=OpenRCT2; binary=openrct2; saves=save; pattern='*.park' ;;
+  *) echo "usage: scripts/demo openloco|openrct2 [--size WxH] [--fps N] [--keep] [save]" >&2; exit 2 ;;
+esac
+shift
+size=640x360 fps=20 keep=0 save=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --size) size="$2"; shift 2 ;;
+    --fps) fps="$2"; shift 2 ;;
+    --keep) keep=1; shift ;;
+    *) save="$1"; shift ;;
+  esac
+done
+case "$fps" in 60|30|20|15|12|10) ;; *) echo "--fps must divide 60: 60, 30, 20, 15, 12 or 10" >&2; exit 2 ;; esac
+command -v img2webp >/dev/null || { echo "img2webp not found: brew install webp" >&2; exit 1; }
+
+if [ -z "$save" ]; then
+  [ "$(uname -s)" = Darwin ] || { echo "name a save to play the demo on" >&2; exit 2; }
+  dir="$HOME/Library/Application Support/$name/$saves"
+  save="$(find "$dir" -type f -name "$pattern" -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -n 1 || true)"
+  [ -n "$save" ] || { echo "no save in $dir: name one" >&2; exit 2; }
+fi
+[ -f "$save" ] || { echo "no save at $save" >&2; exit 2; }
+echo "Demo on $save"
+
+# Build first, so the game starts as soon as it's launched
+scripts/install "$game" --no-run
+
+frames="$(mktemp -d "${TMPDIR:-/tmp}/cs3d-demo.XXXXXX")"
+game_pid=
+cleanup() {
+  [ -n "$game_pid" ] && kill "$game_pid" 2>/dev/null || true
+  [ "$keep" = 1 ] && echo "Frames kept in $frames" || rm -rf "${frames:?}"
+}
+trap cleanup EXIT
+
+CS3D_RENDERER_DEMO="$frames" CS3D_RENDERER_DEMO_SIZE="$size" CS3D_RENDERER_LEAN=1 SDL_AUDIODRIVER=dummy \
+  SDL_MAC_BACKGROUND_APP=1 SDL_WINDOW_ACTIVATE_WHEN_SHOWN=0 SDL_WINDOW_ACTIVATE_WHEN_RAISED=0 \
+  scripts/install "$game" "$save" > "$frames/game.log" 2>&1 &
+game_pid=$!
+
+# The plugin starts a few seconds after the view first shows and writes `done` after its last frame
+waited=0
+while [ ! -f "$frames/done" ]; do
+  if ! kill -0 "$game_pid" 2>/dev/null; then
+    echo "the game quit before the demo finished; its log:" >&2
+    tail -n 20 "$frames/game.log" >&2
+    exit 1
+  fi
+  if [ "$waited" -ge 90 ] && [ ! -d "$frames/rotate" ]; then
+    echo "no demo after ${waited}s: is CS3D Renderer the game's renderer (Options > Rendering)?" >&2
+    exit 1
+  fi
+  sleep 1
+  waited=$((waited + 1))
+done
+kill "$game_pid" 2>/dev/null || true
+wait "$game_pid" 2>/dev/null || true
+game_pid=
+
+out=target/demo
+mkdir -p "$out"
+step=$((60 / fps))
+duration=$((1000 / fps))
+for move in rotate lean vr; do
+  shots=()
+  n=0
+  for shot in "$frames/$move"/*.ppm; do
+    [ $((n % step)) = 0 ] && shots+=("$shot")
+    n=$((n + 1))
+  done
+  [ ${#shots[@]} -gt 0 ] || { echo "no $move frames" >&2; exit 1; }
+  # VR's shots are smoothed (supersampled), not the game's pixels: lossy keeps them small
+  quality=-lossless
+  [ "$move" = vr ] && quality="-lossy -q 85"
+  # shellcheck disable=SC2086
+  img2webp -loop 0 $quality -m 6 -d "$duration" "${shots[@]}" -o "$out/$game-$move.webp" 2>/dev/null
+  echo "$out/$game-$move.webp: ${#shots[@]} frames, $(du -h "$out/$game-$move.webp" | cut -f1)"
+done

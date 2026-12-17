@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Builds the renderer (release), copies it into a game's renderers folder, then builds and runs the game
+# (--no-run builds it but doesn't run it):
+#   scripts/install openloco|openrct2 [--no-run] [game arguments...]
+# The game is built from its repo next to this one (its renderer-plugins branch) in ~/Library/Developer/<Game>-build,
+# configured once as the game's AGENTS.md says. Overrides: RENDERERS_DIR, GAME_DIR, GAME_BUILD_DIR.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+game="${1:-}"
+case "$game" in
+  openloco) name=OpenLoco; exe=OpenLoco; binary=OpenLoco ;;
+  openrct2) name=OpenRCT2; exe=OpenRCT2; binary=openrct2 ;;
+  *) echo "usage: scripts/install openloco|openrct2 [--no-run] [game arguments...]" >&2; exit 2 ;;
+esac
+shift
+run=1
+if [ "${1:-}" = --no-run ]; then run=0; shift; fi
+
+case "$(uname -s)" in
+  Darwin) lib=libcs3d_renderer.dylib; dir="$HOME/Library/Application Support/$name/renderers" ;;
+  Linux)  lib=libcs3d_renderer.so;    dir="${XDG_DATA_HOME:-$HOME/.local/share}/$name/renderers"
+          [ "$game" = openrct2 ] && dir="${XDG_CONFIG_HOME:-$HOME/.config}/OpenRCT2/renderers" ;;
+  *)      lib=cs3d_renderer.dll;      dir="${USERPROFILE:-$HOME}/Documents/$name/renderers" ;;
+esac
+dir="${RENDERERS_DIR:-$dir}"
+
+# Use the same output directory for the build and copy, even if Cargo has a configured default.
+target_dir="${CARGO_TARGET_DIR:-target}"
+cargo build --release --target-dir "$target_dir"
+mkdir -p "$dir"
+# A new file, not the old one overwritten: macOS kills a process loading a signed library changed in place
+rm -f "$dir/$lib"
+cp "$target_dir/release/$lib" "$dir/$lib"
+echo "Installed $lib -> $dir"
+
+source_dir="${GAME_DIR:-../$name}"
+build_dir="${GAME_BUILD_DIR:-$HOME/Library/Developer/$name-build}"
+branch="$(git -C "$source_dir" branch --show-current 2>/dev/null || true)"
+[ "$branch" = renderer-plugins ] || echo "warning: $source_dir is on '$branch', not renderer-plugins" >&2
+if [ ! -f "$build_dir/build.ninja" ]; then
+  echo "$build_dir isn't configured: see $source_dir/AGENTS.md" >&2
+  exit 1
+fi
+ninja -C "$build_dir"
+[ "$run" = 1 ] || exit 0
+
+# One game at a time: the running one quits for the new build
+pkill -x "$exe" 2>/dev/null && sleep 1 || true
+pkill -x "$binary" 2>/dev/null || true
+if [ "$(uname -s)" = Darwin ]; then
+  app="$build_dir/$name.app"
+  if [ "$game" = openrct2 ]; then
+    # OpenRCT2 runs from /Applications (its AGENTS.md), signed ad hoc
+    rm -rf "/Applications/$name.app"
+    cp -R "$app" /Applications/
+    codesign --force --deep -s - "/Applications/$name.app"
+    app="/Applications/$name.app"
+  fi
+  exec "$app/Contents/MacOS/$exe" "$@"
+fi
+exec "$build_dir/$binary" "$@"

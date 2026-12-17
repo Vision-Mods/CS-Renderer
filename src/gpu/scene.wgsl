@@ -1,0 +1,406 @@
+// Draws a scene's placed cards as palette indices: `reference.rs`'s `Band::draw`, four pixels of a row per
+// invocation (one word of the frame). Each workgroup is a 16×16 tile and walks its tile's cards in the scene's order,
+// keeping each pixel's column and what the columns before it came to in registers. A card is read and its homography
+// taken once for the four: the next pixel's is two half pixels on, so whole-number adds. Whole numbers only, so every
+// pixel is the reference's: 32-bit for narrow cards (`Placed::narrow`: most, and GPUs without native 64-bit integers
+// emulate them slowly), 64-bit where `Placed::sample` needs it.
+
+struct Placed {
+    to_sprite: array<i64, 9>, // half pixels from the box's top-left (X, Y, 1) to (U, V, W)
+    fold: array<i64, 3>,      // the half of a folded ground tile it keeps: fold[0] s + fold[1] t + fold[2] >= 0
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    push: i32,
+    push_x: i32,
+    push_y: i32,
+    atlas_origin: u32, // the sprite's top-left, as an index into the atlas
+    size: u32,         // width | height << 16
+    column: u32,       // the column + 1 | BLENDED | BLEND_SOURCE | NARROW | GROUND
+    remap: u32,
+    remap_size: u32,
+}
+
+struct Params {
+    width: u32,
+    height: u32,
+    tiles_x: u32,
+    backing: u32,
+    max_push: i32,
+    pitch_words: u32, // a row of the frame, in words
+    edge_shift: u32,  // the margin (reference.rs `edge_shift`)
+}
+
+const ATLAS_SIZE: u32 = 8192u;
+const COLUMN_MASK: u32 = 0xFFFFu;
+const BLENDED: u32 = 0x10000u;
+const BLEND_SOURCE: u32 = 0x20000u;
+const NARROW: u32 = 0x40000u;
+const GROUND: u32 = 0x80000u;
+const SURFACE: u32 = 0x100000u;
+const VEIL_MARGIN: i32 = 256; // reference.rs VEIL_MARGIN
+const OFF: vec2<i32> = vec2<i32>(-1, -1);
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> atlas: array<u32>; // four indices to a word, little end first
+@group(0) @binding(2) var<storage, read> remaps: array<u32>;
+@group(0) @binding(3) var<storage, read> placed: array<Placed>;
+@group(0) @binding(4) var<storage, read> tile_starts: array<u32>; // a tile's cards are tile_cards[start..next start]
+@group(0) @binding(5) var<storage, read> tile_cards: array<u32>;
+@group(0) @binding(6) var<storage, read_write> frame: array<u32>; // rows of pitch_words
+
+fn atlas_index(i: u32) -> u32 {
+    return (atlas[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu;
+}
+
+fn remap_index(i: u32) -> u32 {
+    return (remaps[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu;
+}
+
+// a / b for 0 <= a and 0 < b (both under 2^62), or -1 when it is `limit` or more. 64-bit division is slow on GPUs
+// that emulate it, so a float estimate is corrected to the exact floor: it is within one of it below 2^17.
+fn floor_divide(a: i64, b: i64, limit: u32) -> i32 {
+    let estimate = f32(a) / f32(b);
+    if estimate >= f32(limit) + 1.0 {
+        return -1;
+    }
+    var q = i32(estimate);
+    let r = a - i64(q) * b;
+    if r < 0li {
+        q -= 1;
+    } else if r >= b {
+        q += 1;
+    }
+    if q >= i32(limit) {
+        return -1;
+    }
+    return q;
+}
+
+// floor_divide in 32 bits, for 0 <= a, 0 < b, both under 2^30: q b stays under 2^31
+fn floor_divide32(a: i32, b: i32, limit: u32) -> i32 {
+    let estimate = f32(a) / f32(b);
+    if estimate >= f32(limit) + 1.0 {
+        return -1;
+    }
+    var q = i32(estimate);
+    let r = a - q * b;
+    if r < 0 {
+        q -= 1;
+    } else if r >= b {
+        q += 1;
+    }
+    if q >= i32(limit) {
+        return -1;
+    }
+    return q;
+}
+
+// The sprite pixel at a narrow card's (U, V, W) off the ground, or OFF
+fn plain32(size: u32, fold: vec3<i32>, u: i32, v: i32, w: i32) -> vec2<i32> {
+    if w <= 0 || u < 0 || v < 0 {
+        return OFF;
+    }
+    let s = floor_divide32(u, w, size & 0xFFFFu);
+    let t = floor_divide32(v, w, size >> 16u);
+    if s < 0 || t < 0 || fold.x * s + fold.y * t + fold.z < 0 {
+        return OFF;
+    }
+    return vec2<i32>(s, t);
+}
+
+// The same for a wide card
+fn plain64(size: u32, fold: array<i64, 3>, u: i64, v: i64, w: i64) -> vec2<i32> {
+    if w <= 0li || u < 0li || v < 0li {
+        return OFF;
+    }
+    let s = floor_divide(u, w, size & 0xFFFFu);
+    let t = floor_divide(v, w, size >> 16u);
+    if s < 0 || t < 0 || fold[0] * i64(s) + fold[1] * i64(t) + fold[2] < 0li {
+        return OFF;
+    }
+    return vec2<i32>(s, t);
+}
+
+// A sprite pixel along an axis of a narrow card and the way to the one beside it, when within the margin of it
+// (reference.rs `Placed::sample`); -2 when off the card
+fn cell32(a: i32, w: i32, size: u32, margin: i32) -> vec2<i32> {
+    if a < -margin {
+        return vec2<i32>(-2, 0);
+    }
+    if a < 0 {
+        return vec2<i32>(-1, 1);
+    }
+    let q = floor_divide32(a, w, size + 1u);
+    if q < 0 {
+        return vec2<i32>(-2, 0);
+    }
+    let r = a - q * w;
+    if 0 < r && r < margin {
+        return vec2<i32>(q, -1);
+    }
+    if r >= w - margin {
+        return vec2<i32>(q, 1);
+    }
+    return vec2<i32>(q, 0);
+}
+
+// The same for a wide card
+fn cell64(a: i64, w: i64, size: u32, margin: i64) -> vec2<i32> {
+    if a < -margin {
+        return vec2<i32>(-2, 0);
+    }
+    if a < 0li {
+        return vec2<i32>(-1, 1);
+    }
+    let q = floor_divide(a, w, size + 1u);
+    if q < 0 {
+        return vec2<i32>(-2, 0);
+    }
+    let r = a - i64(q) * w;
+    if 0li < r && r < margin {
+        return vec2<i32>(q, -1);
+    }
+    if r >= w - margin {
+        return vec2<i32>(q, 1);
+    }
+    return vec2<i32>(q, 0);
+}
+
+// The sprite pixel at a narrow ground card's (U, V, W) and the ways to those beside it: (s, t, ds, dt), s -2 when off
+fn sample32(size: u32, u: i32, v: i32, w: i32) -> vec4<i32> {
+    if w <= 0 {
+        return vec4<i32>(-2, 0, 0, 0);
+    }
+    let margin = w >> params.edge_shift;
+    let s = cell32(u, w, size & 0xFFFFu, margin);
+    let t = cell32(v, w, size >> 16u, margin);
+    if s.x == -2 || t.x == -2 {
+        return vec4<i32>(-2, 0, 0, 0);
+    }
+    return vec4<i32>(s.x, t.x, s.y, t.y);
+}
+
+// The same for a wide card
+fn sample64(size: u32, u: i64, v: i64, w: i64) -> vec4<i32> {
+    if w <= 0li {
+        return vec4<i32>(-2, 0, 0, 0);
+    }
+    let margin = w >> params.edge_shift;
+    let s = cell64(u, w, size & 0xFFFFu, margin);
+    let t = cell64(v, w, size >> 16u, margin);
+    if s.x == -2 || t.x == -2 {
+        return vec4<i32>(-2, 0, 0, 0);
+    }
+    return vec4<i32>(s.x, t.x, s.y, t.y);
+}
+
+// Whether a ground card's sprite pixel is on it and shows anything
+fn shows(card: Placed, s: i32, t: i32) -> bool {
+    if s < 0 || t < 0 || s >= i32(card.size & 0xFFFFu) || t >= i32(card.size >> 16u) {
+        return false;
+    }
+    if (card.column & NARROW) != 0u {
+        if i32(card.fold[0]) * s + i32(card.fold[1]) * t + i32(card.fold[2]) < 0 {
+            return false;
+        }
+    } else if card.fold[0] * i64(s) + card.fold[1] * i64(t) + card.fold[2] < 0li {
+        return false;
+    }
+    return atlas_index(card.atlas_origin + u32(t) * ATLAS_SIZE + u32(s)) != 0u;
+}
+
+// The ground's sprite pixel sampled (`sample32`/`sample64`) if it shows, else the first beside it within the margin
+// that does, or OFF
+fn pick(card: Placed, c: vec4<i32>) -> vec2<i32> {
+    if c.x == -2 {
+        return OFF;
+    }
+    if shows(card, c.x, c.y) {
+        return c.xy;
+    }
+    if c.z != 0 && shows(card, c.x + c.z, c.y) {
+        return vec2<i32>(c.x + c.z, c.y);
+    }
+    if c.w != 0 && shows(card, c.x, c.y + c.w) {
+        return vec2<i32>(c.x, c.y + c.w);
+    }
+    if c.z != 0 && c.w != 0 && shows(card, c.x + c.z, c.y + c.w) {
+        return vec2<i32>(c.x + c.z, c.y + c.w);
+    }
+    return OFF;
+}
+
+// One pixel: the column being drawn (its last index, the column + 1, how far behind) and what the columns before
+// came to
+struct Pixel {
+    column: u32,
+    column_index: u32,
+    column_push: i32,
+    park_index: u32,
+    park_push: i32,
+    veil_push: i32, // the nearest blended card's (reference.rs VEIL_MARGIN), its map and column
+    veil_map: u32,
+    veil_column: u32,
+}
+
+// A card at pixel x of the row, st the sprite pixel there (or OFF)
+fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, st: vec2<i32>) {
+    if x < card.left || x >= card.right || st.x < 0 {
+        return;
+    }
+    let s = st.x;
+    let t = st.y;
+    var index = atlas_index(card.atlas_origin + u32(t) * ATLAS_SIZE + u32(s));
+    if index == 0u {
+        return;
+    }
+    let push = card.push + card.push_x * s + card.push_y * t;
+    let card_column = card.column & COLUMN_MASK;
+
+    if (card.column & BLENDED) != 0u {
+        var map = 0u;
+        if (card.column & BLEND_SOURCE) != 0u {
+            map = (index - 1u) * 256u;
+        }
+        if map + 256u > card.remap_size {
+            return;
+        }
+        if (*p).column != card_column {
+            if (*p).column != 0u && (*p).column_push <= (*p).park_push {
+                (*p).park_index = (*p).column_index;
+                (*p).park_push = (*p).column_push;
+            }
+            if push > (*p).park_push {
+                return;
+            }
+            (*p).column = card_column;
+            (*p).column_index = (*p).park_index;
+            if (*p).park_index == 0u {
+                (*p).column_index = params.backing; // what the frame's column is cleared to
+            }
+            (*p).column_push = (*p).park_push;
+        } else if (*p).park_index != 0u && push + VEIL_MARGIN < (*p).park_push {
+            let parked = remap_index(card.remap + map + (*p).park_index);
+            if parked != 0u {
+                (*p).park_index = parked;
+            }
+        }
+        let remapped = remap_index(card.remap + map + (*p).column_index);
+        if remapped != 0u {
+            (*p).column_index = remapped;
+        }
+        if push < (*p).veil_push {
+            (*p).veil_push = push;
+            (*p).veil_map = card.remap + map;
+            (*p).veil_column = card_column;
+        }
+        return;
+    }
+
+    if push > (*p).veil_push + VEIL_MARGIN && ((*p).veil_column != card_column || (card.column & SURFACE) != 0u) {
+        let veiled = remap_index((*p).veil_map + index);
+        if veiled != 0u {
+            index = veiled;
+        }
+    }
+    if (*p).column != card_column {
+        if (*p).column != 0u && (*p).column_push <= (*p).park_push {
+            (*p).park_index = (*p).column_index;
+            (*p).park_push = (*p).column_push;
+        }
+        (*p).column = card_column;
+    }
+    (*p).column_index = index;
+    (*p).column_push = push;
+}
+
+fn resolve(p: Pixel) -> u32 {
+    var park_index = p.park_index;
+    if p.column != 0u && p.column_push <= p.park_push {
+        park_index = p.column_index;
+    }
+    if park_index == 0u {
+        return params.backing;
+    }
+    return park_index;
+}
+
+@compute @workgroup_size(4, 16)
+fn draw(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>) {
+    if id.x >= params.pitch_words || id.y >= params.height {
+        return;
+    }
+    let x = i32(id.x * 4u);
+    let y = i32(id.y);
+
+    let start = Pixel(0u, 0u, 0, 0u, params.max_push, params.max_push, 0u, 0u);
+    var p0 = start;
+    var p1 = start;
+    var p2 = start;
+    var p3 = start;
+
+    let tile = group.y * params.tiles_x + group.x;
+    let end = tile_starts[tile + 1u];
+    for (var n = tile_starts[tile]; n < end; n++) {
+        let card = placed[tile_cards[n]];
+        if y < card.top || y >= card.bottom || x + 3 < card.left || x >= card.right {
+            continue;
+        }
+        // Half pixels from the box's top-left
+        let px = 2 * (x - card.left) + 1;
+        let py = 2 * (y - card.top) + 1;
+        let m = card.to_sprite;
+        var st0: vec2<i32>;
+        var st1: vec2<i32>;
+        var st2: vec2<i32>;
+        var st3: vec2<i32>;
+        let ground = (card.column & GROUND) != 0u;
+        if (card.column & NARROW) != 0u {
+            let u = i32(m[0]) * px + i32(m[1]) * py + i32(m[2]);
+            let v = i32(m[3]) * px + i32(m[4]) * py + i32(m[5]);
+            let w = i32(m[6]) * px + i32(m[7]) * py + i32(m[8]);
+            let du = 2 * i32(m[0]);
+            let dv = 2 * i32(m[3]);
+            let dw = 2 * i32(m[6]);
+            if ground {
+                st0 = pick(card, sample32(card.size, u, v, w));
+                st1 = pick(card, sample32(card.size, u + du, v + dv, w + dw));
+                st2 = pick(card, sample32(card.size, u + 2 * du, v + 2 * dv, w + 2 * dw));
+                st3 = pick(card, sample32(card.size, u + 3 * du, v + 3 * dv, w + 3 * dw));
+            } else {
+                let fold = vec3<i32>(i32(card.fold[0]), i32(card.fold[1]), i32(card.fold[2]));
+                st0 = plain32(card.size, fold, u, v, w);
+                st1 = plain32(card.size, fold, u + du, v + dv, w + dw);
+                st2 = plain32(card.size, fold, u + 2 * du, v + 2 * dv, w + 2 * dw);
+                st3 = plain32(card.size, fold, u + 3 * du, v + 3 * dv, w + 3 * dw);
+            }
+        } else {
+            let u = m[0] * i64(px) + m[1] * i64(py) + m[2];
+            let v = m[3] * i64(px) + m[4] * i64(py) + m[5];
+            let w = m[6] * i64(px) + m[7] * i64(py) + m[8];
+            let du = m[0] + m[0];
+            let dv = m[3] + m[3];
+            let dw = m[6] + m[6];
+            if ground {
+                st0 = pick(card, sample64(card.size, u, v, w));
+                st1 = pick(card, sample64(card.size, u + du, v + dv, w + dw));
+                st2 = pick(card, sample64(card.size, u + du + du, v + dv + dv, w + dw + dw));
+                st3 = pick(card, sample64(card.size, u + du + du + du, v + dv + dv + dv, w + dw + dw + dw));
+            } else {
+                st0 = plain64(card.size, card.fold, u, v, w);
+                st1 = plain64(card.size, card.fold, u + du, v + dv, w + dw);
+                st2 = plain64(card.size, card.fold, u + du + du, v + dv + dv, w + dw + dw);
+                st3 = plain64(card.size, card.fold, u + du + du + du, v + dv + dv + dv, w + dw + dw + dw);
+            }
+        }
+        visit(&p0, card, x, st0);
+        visit(&p1, card, x + 1, st1);
+        visit(&p2, card, x + 2, st2);
+        visit(&p3, card, x + 3, st3);
+    }
+
+    frame[id.y * params.pitch_words + id.x] =
+        resolve(p0) | resolve(p1) << 8u | resolve(p2) << 16u | resolve(p3) << 24u;
+}

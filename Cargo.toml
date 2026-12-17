@@ -1,0 +1,19 @@
+[package]
+name = "cs3d_renderer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "CS3D Renderer: a shared 3D sprite renderer for OpenLoco and OpenRCT2"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+panic = "abort"
+
+[dependencies]
+pollster = "1.0.3"
+rayon = "1.12.0"
+# Vulkan and DX12 on PC, Metal on macOS. No GL or WebGPU: the plugin only runs native.
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal"] }

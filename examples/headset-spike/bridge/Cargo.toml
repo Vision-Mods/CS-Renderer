@@ -1,0 +1,16 @@
+[package]
+name = "headset_bridge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+pollster = "1.0.3"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "metal"] }
+cs3d_renderer = { path = "../../.." }
+objc2 = "0.6.5"
+objc2-metal = "0.3.2"

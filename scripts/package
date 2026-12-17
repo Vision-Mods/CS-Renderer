@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Builds the macOS release plugin, signs it with a Developer ID and notarizes it:
+#   scripts/package [--no-notarize]
+# Writes target/package/CS3D-Renderer-<version>-macos-arm64.zip (the dylib and LICENSE). Notarizes with the App Store
+# Connect API key in ~/.config/appstoreconnect/config.json (as Scripts/xcc), or ASC_ISSUER_ID/ASC_KEY_ID/ASC_KEY_PATH.
+# A dylib can't be stapled: Gatekeeper checks its ticket online. The identity (a login-keychain Developer ID
+# Application) comes from SIGN_IDENTITY, else this checkout's `git config cs3d.signIdentity`, kept out of the repo.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+notarize=1
+[ "${1:-}" = --no-notarize ] && notarize=0
+identity="${SIGN_IDENTITY:-$(git config cs3d.signIdentity || true)}"
+[ -n "$identity" ] || { echo "set SIGN_IDENTITY or git config cs3d.signIdentity" >&2; exit 1; }
+lib=libcs3d_renderer.dylib
+version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
+out=target/package
+name="CS3D-Renderer-$version-macos-arm64"
+
+cargo build --release --locked --target aarch64-apple-darwin
+rm -rf "$out/$name" && mkdir -p "$out/$name"
+cp "target/aarch64-apple-darwin/release/$lib" LICENSE "$out/$name/"
+# Cargo's ID is its build path on this Mac
+install_name_tool -id "@rpath/$lib" "$out/$name/$lib"
+for symbol in _openloco_renderer_plugin _openrct2_renderer_plugin; do
+  nm -gU "$out/$name/$lib" | grep -q " T $symbol$" || { echo "missing $symbol" >&2; exit 1; }
+done
+codesign --force --sign "$identity" --timestamp --options runtime "$out/$name/$lib"
+codesign --verify --strict --verbose=2 "$out/$name/$lib"
+
+rm -f "$out/$name.zip"
+ditto -c -k --keepParent "$out/$name" "$out/$name.zip"
+if [ "$notarize" = 1 ]; then
+  read -r issuer key_id key_path < <(python3 - <<'EOF'
+import json, os
+from pathlib import Path
+cfg = {}
+path = Path.home() / ".config/appstoreconnect/config.json"
+if path.exists():
+    cfg = json.loads(path.read_text())
+get = lambda env, key: os.environ.get(env) or cfg.get(key) or ""
+print(get("ASC_ISSUER_ID", "issuer_id"), get("ASC_KEY_ID", "key_id"), os.path.expanduser(get("ASC_KEY_PATH", "key_path")))
+EOF
+  )
+  xcrun notarytool submit "$out/$name.zip" --issuer "$issuer" --key-id "$key_id" --key "$key_path" --wait
+fi
+echo "$out/$name.zip"

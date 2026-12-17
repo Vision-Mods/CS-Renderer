@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# The in-game benchmark behind the README's Performance table (examples/bench):
+#   scripts/bench [openloco] [openrct2] [--rounds N] [--size WxH] [--zoom Z] [--baseline REV]
+#                 [--loco-save PATH] [--loco-center X,Y] [--rct-save PATH] [--whole-viewport]
+# Builds the plugin and both games (their builds in ~/Library/Developer/<Game>-build, configured as for
+# scripts/install), links timing builds of the games into Cargo's target directory, then renders each game's save
+# still and panning at 2560x1440, zoom 0 by default, the simulation running, with the built-in renderer and CS3D
+# (panning with "Lean with panning" off and on; and the plugin at --baseline, leaning, to compare a change), the rounds
+# interleaved (3 by default). Prints mean / median / p95 times: of the games' own frames' window drawing (built in, a still
+# view redraws only what moved and a pan shifts the pixels and draws the strip uncovered, while a leaning plugin paints
+# and draws the whole view), or with --whole-viewport of rendering the whole viewport every frame, whatever draws it.
+# Saves: OpenLoco's newest, OpenRCT2's Six Flags Magic Mountain Christmas 2024 (else its newest). The games run in the
+# background, never taking focus, so fullscreen apps stay put; an otherwise idle machine keeps timings steady. macOS only.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+games=()
+for arg in "$@"; do
+  case "$arg" in openloco|openrct2) games+=("$arg") ;; esac
+done
+[ ${#games[@]} -gt 0 ] || games=(openloco openrct2)
+
+cargo build --release --lib
+for game in "${games[@]}"; do
+  case "$game" in openloco) name=OpenLoco ;; openrct2) name=OpenRCT2 ;; esac
+  build_dir="$HOME/Library/Developer/$name-build"
+  [ -f "$build_dir/build.ninja" ] || { echo "$build_dir isn't configured: see ../$name/AGENTS.md" >&2; exit 1; }
+  ninja -C "$build_dir"
+done
+cargo run --release --example bench -- "$@"
