@@ -635,9 +635,10 @@ fn target(frame: &Frame) -> Target {
 }
 
 /// A column's nth image, flagged OVERLAY if drawn over its tile's ground: the games draw what they attach to the ground
-/// right after it, as the same tile's
+/// right after it, as the same tile's in the same box (a tile's other images, as its cliffs, sort before or after it in
+/// their own boxes)
 fn over_ground<P: Painted>(images: &[P], n: usize, mut image: Image) -> Image {
-    let tile = |painted: &P| painted.surface().map(|(x, y, _)| (x, y));
+    let tile = |painted: &P| painted.surface().map(|(x, y, _)| (x, y, painted.bounds()));
     if n > 0 && tile(&images[n]).is_some() && tile(&images[n]) == tile(&images[n - 1]) {
         image.flags |= OVERLAY;
     }
@@ -1095,10 +1096,13 @@ mod tests {
                     // Zoomed out, every so many pixels of the full-size sprite
                     let (x, y) = (-32 + (column << at.zoom), top + (row << at.zoom));
                     if on_tile(at.image & !OVERLAYS, 2 * i64::from(x) + 1, 2 * i64::from(y) + 1) {
-                        // Overlays: a checkerboard, or snow over all the tile
+                        // Overlays: a checkerboard, or snow over all the tile, or a checkerboard on its right
                         let index = match at.image & OVERLAYS {
                             0 => 5,
                             SNOW_IMAGE => 8,
+                            CLIFF_IMAGE if y < top + 2 => 3,
+                            CLIFF_IMAGE => continue,
+                            PATCHY_IMAGE if x < 0 || (x + y).rem_euclid(2) != 0 => continue,
                             _ if (x + y).rem_euclid(2) == 0 => 7,
                             _ => continue,
                         };
@@ -1119,7 +1123,12 @@ mod tests {
     const OVERLAY_IMAGE: u64 = 1 << 41;
     /// A tile's image with this is snow over all its ground
     const SNOW_IMAGE: u64 = 1 << 42;
-    const OVERLAYS: u64 = OVERLAY_IMAGE | SNOW_IMAGE;
+    /// A tile's image with this is a checkerboard on its right only, a sprite cropped apart from its ground's
+    const PATCHY_IMAGE: u64 = 1 << 43;
+    /// A tile's image with this is another of its images in its own box, sorted before its ground (as a cliff): a sliver
+    /// of the tile's top
+    const CLIFF_IMAGE: u64 = 1 << 44;
+    const OVERLAYS: u64 = OVERLAY_IMAGE | SNOW_IMAGE | PATCHY_IMAGE | CLIFF_IMAGE;
 
     #[derive(Clone, Copy)]
     struct Tile {
@@ -1137,6 +1146,12 @@ mod tests {
             (self.y - self.x, (self.x + self.y) / 2 - self.base)
         }
         fn bounds(&self) -> ([i32; 3], [i32; 3]) {
+            if self.image & CLIFF_IMAGE != 0 {
+                return (
+                    [self.x, self.y + 31, self.base - 16],
+                    [self.x + 31, self.y + 31, self.base],
+                );
+            }
             ([self.x, self.y, self.base], [self.x + 31, self.y + 31, self.base])
         }
         fn surface(&self) -> Option<(i32, i32, i32)> {
@@ -1198,16 +1213,22 @@ mod tests {
         }
     }
 
-    /// Hilly ground tiles, each with these overlays drawn over it in turn
+    /// Hilly ground tiles, each with these overlays drawn over it in turn (a cliff before it)
     fn hills(overlays: &[u64]) -> Vec<Tile> {
         let mut tiles: Vec<Tile> = (-40..40)
             .flat_map(|tx| (-40..40).map(move |ty| Land::tile(tx, ty)))
             .flat_map(|tile| {
-                let over = overlays.iter().map(move |&overlay| Tile {
+                let with = move |overlay: u64| Tile {
                     image: tile.image | overlay,
                     ..tile
-                });
-                std::iter::once(tile).chain(over)
+                };
+                let (before, after): (Vec<u64>, Vec<u64>) =
+                    overlays.iter().partition(|&&overlay| overlay == CLIFF_IMAGE);
+                before
+                    .into_iter()
+                    .map(with)
+                    .chain(std::iter::once(tile))
+                    .chain(after.into_iter().map(with))
             })
             .collect();
         tiles.sort_by_key(|tile| tile.x + tile.y);
@@ -1236,6 +1257,27 @@ mod tests {
                 let seams = pixels.iter().filter(|&&index| index != 7 && index != 8).count();
                 assert_eq!(seams, 0, "zoom {zoom}, {time} s into the swing");
             });
+        }
+    }
+
+    #[test]
+    fn patchy_dithering_holds_through_a_swing() {
+        // As the game's part-snow: a dithered overlay over part of its tile, so cropped apart from its ground, which
+        // the tile's cliff before it isn't
+        let tiles = hills(&[CLIFF_IMAGE, PATCHY_IMAGE]);
+        for zoom in [0, 1] {
+            let mut shares = Vec::new();
+            swing(&tiles, zoom, |pixels, _| {
+                let dithered = pixels.iter().filter(|&&index| index == 7).count();
+                shares.push(dithered as f64 / pixels.len() as f64);
+            });
+            for (step, share) in shares.iter().enumerate() {
+                assert!(
+                    (share - shares[0]).abs() < 0.02,
+                    "zoom {zoom} step {step}: {share} at rest {}",
+                    shares[0]
+                );
+            }
         }
     }
 

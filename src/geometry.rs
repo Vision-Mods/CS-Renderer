@@ -106,13 +106,15 @@ pub struct Under {
     pub view_y: i32,
 }
 
-/// The ground image an overlay at `at` is drawn over (`OVERLAY`): the last before it that isn't one, the same tile's
+/// The ground image an overlay at `at` is drawn over (`OVERLAY`): the last before it that isn't one, the same tile's in
+/// the same box
 fn ground_under(images: &[Image], at: usize) -> Under {
     let image = &images[at];
     let Some(ground) = images[..at].iter().rev().find(|image| image.flags & OVERLAY == 0) else {
         return Under::default();
     };
-    if ground.width == 0 || (ground.tile_x, ground.tile_y) != (image.tile_x, image.tile_y) {
+    let place = |image: &Image| (image.tile_x, image.tile_y, image.bounds_min, image.bounds_max);
+    if ground.width == 0 || place(ground) != place(image) {
         return Under::default();
     }
     Under {
