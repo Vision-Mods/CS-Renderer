@@ -459,10 +459,22 @@ mod tests {
         assert_eq!(apart, 0, "{what}: {apart} bytes apart");
     }
 
+    // A device without 64-bit shader integers (software adapters) falls back to the reference renderer: skip
+    fn renderer(gpu: &Gpu) -> Option<SceneRenderer> {
+        match SceneRenderer::new(gpu) {
+            Ok(renderer) => Some(renderer),
+            Err(error) if std::env::var_os("CS3D_RENDERER_REQUIRE_GPU").is_none() => {
+                eprintln!("skipping: {error}");
+                None
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+
     #[test]
     fn random_scenes_match_the_reference() {
         let Some(gpu) = gpu() else { return };
-        let mut renderer = SceneRenderer::new(&gpu).unwrap();
+        let Some(mut renderer) = renderer(&gpu) else { return };
         // Odd sizes leave partial tiles and a partial last word
         for (seed, (width, height, cards)) in [(1, 1, 1), (37, 23, 40), (320, 200, 800), (643, 481, 3000)]
             .into_iter()
@@ -482,7 +494,7 @@ mod tests {
     #[test]
     fn the_64_bit_path_matches_the_reference() {
         let Some(gpu) = gpu() else { return };
-        let mut renderer = SceneRenderer::new(&gpu).unwrap();
+        let Some(mut renderer) = renderer(&gpu) else { return };
         renderer.wide_only = true;
         for seed in 0..8 {
             let owned = random::ground_scene(seed, 643, 481, 3000);
@@ -493,7 +505,7 @@ mod tests {
     #[test]
     fn uploads_only_the_rows_drawn_into() {
         let Some(gpu) = gpu() else { return };
-        let mut renderer = SceneRenderer::new(&gpu).unwrap();
+        let Some(mut renderer) = renderer(&gpu) else { return };
         let mut owned = random::scene(5, 320, 200, 1000);
         compare(&mut renderer, &gpu, &owned, "first");
         // New sprites further down the atlas, which the cards now show, and old rows changed on the CPU only
@@ -529,7 +541,7 @@ mod tests {
     #[test]
     fn at_rest_and_without_sprites_match_the_reference() {
         let Some(gpu) = gpu() else { return };
-        let mut renderer = SceneRenderer::new(&gpu).unwrap();
+        let Some(mut renderer) = renderer(&gpu) else { return };
         let mut owned = random::scene(99, 320, 200, 1000);
         owned.eye = Eye::default();
         compare(&mut renderer, &gpu, &owned, "at rest");
@@ -545,7 +557,7 @@ mod tests {
     fn measure() {
         use std::time::{Duration, Instant};
         let Some(gpu) = gpu() else { return };
-        let mut renderer = SceneRenderer::new(&gpu).unwrap();
+        let Some(mut renderer) = renderer(&gpu) else { return };
         let mut reference = ReferenceRenderer::default();
         // About 8,000 images a 1080p frame at full zoom, as in game; more with the area
         for (width, height) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
