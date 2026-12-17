@@ -1076,7 +1076,7 @@ mod tests {
 
     impl Game for Land {
         fn image(&self, at: &SpriteAt) -> Option<SpriteInfo> {
-            let (top, height) = tile_box(at.image & !OVERLAY_IMAGE);
+            let (top, height) = tile_box(at.image & !OVERLAYS);
             Some(SpriteInfo {
                 width: 64 >> at.zoom,
                 height: (height + (1 << at.zoom) - 1) >> at.zoom,
@@ -1089,15 +1089,16 @@ mod tests {
         }
         fn draw(&self, at: &SpriteAt, pixels: *mut u8, pitch: u32) {
             let info = self.image(at).unwrap();
-            let (top, _) = tile_box(at.image & !OVERLAY_IMAGE);
+            let (top, _) = tile_box(at.image & !OVERLAYS);
             for row in 0..info.height {
                 for column in 0..info.width {
                     // Zoomed out, every so many pixels of the full-size sprite
                     let (x, y) = (-32 + (column << at.zoom), top + (row << at.zoom));
-                    if on_tile(at.image & !OVERLAY_IMAGE, 2 * i64::from(x) + 1, 2 * i64::from(y) + 1) {
-                        // An overlay: a checkerboard
-                        let index = match at.image & OVERLAY_IMAGE {
+                    if on_tile(at.image & !OVERLAYS, 2 * i64::from(x) + 1, 2 * i64::from(y) + 1) {
+                        // Overlays: a checkerboard, or snow over all the tile
+                        let index = match at.image & OVERLAYS {
                             0 => 5,
+                            SNOW_IMAGE => 8,
                             _ if (x + y).rem_euclid(2) == 0 => 7,
                             _ => continue,
                         };
@@ -1116,6 +1117,9 @@ mod tests {
 
     /// A tile's image with this is an overlay drawn over its ground (`Land::draw`)
     const OVERLAY_IMAGE: u64 = 1 << 41;
+    /// A tile's image with this is snow over all its ground
+    const SNOW_IMAGE: u64 = 1 << 42;
+    const OVERLAYS: u64 = OVERLAY_IMAGE | SNOW_IMAGE;
 
     #[derive(Clone, Copy)]
     struct Tile {
@@ -1194,15 +1198,16 @@ mod tests {
         }
     }
 
-    fn hills(overlay: bool) -> Vec<Tile> {
+    /// Hilly ground tiles, each with these overlays drawn over it in turn
+    fn hills(overlays: &[u64]) -> Vec<Tile> {
         let mut tiles: Vec<Tile> = (-40..40)
             .flat_map(|tx| (-40..40).map(move |ty| Land::tile(tx, ty)))
             .flat_map(|tile| {
-                let over = Tile {
-                    image: tile.image | OVERLAY_IMAGE,
+                let over = overlays.iter().map(move |&overlay| Tile {
+                    image: tile.image | overlay,
                     ..tile
-                };
-                std::iter::once(tile).chain(overlay.then_some(over))
+                });
+                std::iter::once(tile).chain(over)
             })
             .collect();
         tiles.sort_by_key(|tile| tile.x + tile.y);
@@ -1211,7 +1216,7 @@ mod tests {
 
     #[test]
     fn swinging_leaves_no_seams_in_the_ground() {
-        let tiles = hills(false);
+        let tiles = hills(&[]);
         for zoom in [0, 2] {
             // Through a rotation's swing, the ground covers every pixel of the view
             swing(&tiles, zoom, |pixels, time| {
@@ -1222,10 +1227,23 @@ mod tests {
     }
 
     #[test]
+    fn swinging_leaves_no_seams_in_snow() {
+        // Snow over every tile (as the game draws it over the ground) and a checkerboard over that: through a
+        // rotation's swing the snow covers the ground everywhere the checkerboard doesn't
+        let tiles = hills(&[SNOW_IMAGE, OVERLAY_IMAGE]);
+        for zoom in [0, 2] {
+            swing(&tiles, zoom, |pixels, time| {
+                let seams = pixels.iter().filter(|&&index| index != 7 && index != 8).count();
+                assert_eq!(seams, 0, "zoom {zoom}, {time} s into the swing");
+            });
+        }
+    }
+
+    #[test]
     fn dithering_over_sloped_ground_holds_through_a_swing() {
         // A checkerboard over every tile, as the game's masked edge blends dither: about half its pixels show, at rest
         // and through the swing, not filled in where pixel centres pass near its holes' edges
-        let tiles = hills(true);
+        let tiles = hills(&[OVERLAY_IMAGE]);
         let mut shares = Vec::new();
         swing(&tiles, 0, |pixels, _| {
             let dithered = pixels.iter().filter(|&&index| index == 7).count();

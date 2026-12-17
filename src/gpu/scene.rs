@@ -14,7 +14,7 @@ use crate::reference::{MAX_PUSH_FIXED, Placed, Scene, Target, edge_shift, place}
 
 const TILE: u32 = 16;
 /// `Placed` in the shader: nine i64, then twelve 32-bit fields
-const PLACED_SIZE: usize = 12 * 8 + 12 * 4;
+const PLACED_SIZE: usize = 12 * 8 + 16 * 4;
 const ATLAS_BYTES: u64 = ATLAS_SIZE as u64 * ATLAS_SIZE as u64;
 const PARAMS_SIZE: u64 = 32;
 
@@ -411,7 +411,8 @@ fn encode_card(scene: &Scene, p: &Placed, out: &mut [u8; PLACED_SIZE]) {
         | if card.flags & BLEND_SOURCE != 0 { 0x20000 } else { 0 }
         | if p.narrow { 0x40000 } else { 0 }
         | if card.flags & GROUND != 0 { 0x80000 } else { 0 }
-        | if card.flags & SURFACE != 0 { 0x100000 } else { 0 };
+        | if card.flags & SURFACE != 0 { 0x100000 } else { 0 }
+        | if p.under_size != 0 { 0x200000 } else { 0 };
     let fields = [
         p.left,
         p.top,
@@ -425,6 +426,10 @@ fn encode_card(scene: &Scene, p: &Placed, out: &mut [u8; PLACED_SIZE]) {
         (column | flags) as i32,
         card.remap as i32,
         card.remap_size as i32,
+        p.under_origin as i32,
+        p.under_size as i32,
+        p.under_offset[0],
+        p.under_offset[1],
     ];
     for (word, field) in narrow.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
         *word = field.to_le_bytes();
@@ -618,6 +623,9 @@ mod tests {
             card: 0,
             narrow: false,
             edge_shift: 0,
+            under_origin: 0,
+            under_size: 0,
+            under_offset: [0; 2],
         };
         // 2×2 tiles: one card over all, one in the last, one on the first's last pixel
         let bins = bin(&[at(0, 0, 32, 32), at(16, 16, 17, 17), at(15, 15, 16, 16)], 2, 2);

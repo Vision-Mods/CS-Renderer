@@ -24,8 +24,9 @@ pub const SURFACE: u32 = 0x4;
 /// (`reference::EDGE_SHIFT`)
 pub const GROUND: u32 = 0x8;
 /// An image's flag: SURFACE, but drawn over its tile's ground (an edge blend, snow, grid lines). It lies on the ground's
-/// planes but takes no margin, which would fill in its holes (the edge blends' dithering) as the eye moves; the ground
-/// under it covers the seams.
+/// planes, and on a sloped tile takes the margin only off its tile's ground (`Card::under`): within it the margin would
+/// fill in its holes (the edge blends' dithering) as the eye moves, but past it the overlays of neighbouring tiles part
+/// as the ground does, and the ground under them showed through as seams (in the snow).
 pub const OVERLAY: u32 = 0x10;
 pub const COLUMN_SHIFT: u32 = 8;
 
@@ -89,6 +90,39 @@ pub struct Card {
     /// The half of a folded ground tile it keeps: view points (in half view units from its top-left) where
     /// fold[0] X + fold[1] Y + fold[2] >= 0. All zero keeps everything.
     pub fold: [i32; 3],
+    /// An overlay on a sloped tile (GROUND): its tile's ground sprite, which says where the tile is
+    pub under: Under,
+}
+
+/// An overlay's tile's ground sprite (`Card::under`): where it is in the atlas and how far right and down of the
+/// overlay's top-left, in view units. No width for none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Under {
+    pub atlas_x: u16,
+    pub atlas_y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub view_x: i32,
+    pub view_y: i32,
+}
+
+/// The ground image an overlay at `at` is drawn over (`OVERLAY`): the last before it that isn't one, the same tile's
+fn ground_under(images: &[Image], at: usize) -> Under {
+    let image = &images[at];
+    let Some(ground) = images[..at].iter().rev().find(|image| image.flags & OVERLAY == 0) else {
+        return Under::default();
+    };
+    if ground.width == 0 || (ground.tile_x, ground.tile_y) != (image.tile_x, image.tile_y) {
+        return Under::default();
+    }
+    Under {
+        atlas_x: ground.atlas_x,
+        atlas_y: ground.atlas_y,
+        width: ground.width,
+        height: ground.height,
+        view_x: ground.view_x - image.view_x,
+        view_y: ground.view_y - image.view_y,
+    }
 }
 
 /// The least a card's plane may face the camera (the cosine between them); 1-unit slopes rising towards the camera
@@ -233,7 +267,7 @@ impl Placer {
         let view_y = f64::from(scene.view_y);
         // The screen's surface: the ground under the middle of the view, as it was followed until now
         let depth_origin = ground_depth(self.ground_height, view_y + f64::from(scene.view_height) / 2.0);
-        let card = |image: &Image, plane: Plane, fold: [i32; 3]| {
+        let card = |image: &Image, under: Under, plane: Plane, fold: [i32; 3]| {
             // The plane from the view position, the same for every column's card of an image, so that they meet
             let origin = depth_on(&plane, view_x, view_y);
             Card {
@@ -247,7 +281,7 @@ impl Placer {
                 width: image.width,
                 height: image.height,
                 flags: image.flags & !OVERLAY
-                    | if sloped(image) && image.flags & OVERLAY == 0 {
+                    | if sloped(image) && (image.flags & OVERLAY == 0 || under.width > 0) {
                         GROUND
                     } else {
                         0
@@ -255,6 +289,7 @@ impl Placer {
                 remap: image.remap,
                 remap_size: image.remap_size,
                 fold,
+                under,
             }
         };
         // Across threads, each image's cards in their places, with the ground's heights, which the ground follows.
@@ -266,20 +301,26 @@ impl Placer {
         };
         let stride = (self.grounds / MEDIAN_SAMPLES).max(1) as i32;
         // Safety: each image's cards' places are written, as many as `size` says
+        let all = images;
         let heights = unsafe {
-            crate::parallel::runs_into(images, cards, PLACE_RUN, size, |_, images, _, places| {
+            crate::parallel::runs_into(images, cards, PLACE_RUN, size, |first, images, _, places| {
                 let mut places = places.iter_mut();
-                for image in images.iter().filter(|image| image.width > 0) {
+                for (n, image) in images.iter().enumerate().filter(|(_, image)| image.width > 0) {
                     let mut put = |card| {
                         places.next().expect("a place for each card").write(card);
                     };
+                    let under = if image.flags & OVERLAY != 0 && sloped(image) {
+                        ground_under(all, first + n)
+                    } else {
+                        Under::default()
+                    };
                     match planes(image, rotation) {
-                        Planes::One(plane) => put(card(image, plane, [0; 3])),
+                        Planes::One(plane) => put(card(image, under, plane, [0; 3])),
                         Planes::Folded(first, second, fold) => {
                             let [a, b, c] = fold;
-                            put(card(image, first, fold));
+                            put(card(image, under, first, fold));
                             // The rest: a X + b Y + c < 0
-                            put(card(image, second, [-a, -b, -c - 1]));
+                            put(card(image, under, second, [-a, -b, -c - 1]));
                         }
                     }
                 }

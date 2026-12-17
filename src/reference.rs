@@ -172,6 +172,11 @@ pub(crate) struct Placed {
     pub narrow: bool,
     /// The margin (`edge_shift`) on ground tiles, 0 for none (elsewhere)
     pub edge_shift: u32,
+    /// An overlay on a sloped tile: its tile's ground sprite (`Card::under`), as an index into the atlas, its
+    /// width | height << 16 (0 for none) and the ground's sprite pixel at the overlay's (0, 0)
+    pub under_origin: u32,
+    pub under_size: u32,
+    pub under_offset: [i32; 2],
 }
 
 impl Placed {
@@ -180,10 +185,27 @@ impl Placed {
         self.left < self.right
     }
 
+    /// Whether an overlay's tile's ground shows anything at the overlay's sprite pixel (s, t): on its tile
+    pub fn under_shows(&self, atlas: &[u8], s: i64, t: i64) -> bool {
+        let (s, t) = (s + i64::from(self.under_offset[0]), t + i64::from(self.under_offset[1]));
+        let (width, height) = (i64::from(self.under_size & 0xFFFF), i64::from(self.under_size >> 16));
+        (0..width).contains(&s)
+            && (0..height).contains(&t)
+            && atlas[self.under_origin as usize + (t * i64::from(ATLAS_SIZE) + s) as usize] != 0
+    }
+
     /// The sprite pixel at the centre of view pixel (x, y) and how far behind the surface it is, if on the sprite. On
     /// the ground, where it shows nothing there (`shows` says which of the sprite's pixels show anything), one beside
-    /// it within the margin (`EDGE_SHIFT`) that does.
-    pub fn sample(&self, card: &Card, x: i32, y: i32, shows: impl Fn(u32, u32) -> bool) -> Option<(u32, u32, i32)> {
+    /// it within the margin (`EDGE_SHIFT`) that does; but on an overlay not where its tile's ground shows (`under`
+    /// says where, `under_shows`), which is a hole in it.
+    pub fn sample(
+        &self,
+        card: &Card,
+        x: i32,
+        y: i32,
+        shows: impl Fn(u32, u32) -> bool,
+        under: impl Fn(i64, i64) -> bool,
+    ) -> Option<(u32, u32, i32)> {
         let m = &self.to_sprite;
         let (px, py) = (i64::from(2 * (x - self.left) + 1), i64::from(2 * (y - self.top) + 1));
         let at = |r: usize| {
@@ -226,12 +248,15 @@ impl Placed {
             (q, nudge)
         };
         let ((s, ds), (t, dt)) = (cell(u), cell(v));
-        let on = |s: i64, t: i64| {
+        let inside = |s: i64, t: i64| {
             (0..i64::from(card.width)).contains(&s)
                 && (0..i64::from(card.height)).contains(&t)
                 && self.fold[0] * s + self.fold[1] * t + self.fold[2] >= 0
-                && shows(s as u32, t as u32)
         };
+        let on = |s: i64, t: i64| inside(s, t) && shows(s as u32, t as u32);
+        if !on(s, t) && self.under_size != 0 && inside(s, t) && under(s, t) {
+            return None;
+        }
         let (s, t) = [(s, t), (s + ds, t), (s, t + dt), (s + ds, t + dt)]
             .into_iter()
             .find(|&(s, t)| on(s, t))?;
@@ -361,6 +386,14 @@ fn place_with(
             } else {
                 0
             },
+            under_origin: u32::from(card.under.atlas_y) * ATLAS_SIZE + u32::from(card.under.atlas_x),
+            under_size: if card.flags & CARD_GROUND != 0 {
+                u32::from(card.under.width) | u32::from(card.under.height) << 16
+            } else {
+                0
+            },
+            // The overlay's sprite pixels on the ground's: both are the game's sprites at one zoom, whole pixels apart
+            under_offset: [card.under.view_x, card.under.view_y].map(|d| -(i64::from(d) / sprite_scale) as i32),
         })
     };
 
@@ -657,7 +690,13 @@ impl Band<'_> {
             for x in placed.left..placed.right {
                 let i = row + x as usize;
                 let index_at = |s: u32, t: u32| atlas[sprite_origin + t as usize * ATLAS_SIZE as usize + s as usize];
-                let Some((s, t, push)) = placed.sample(card, x, y, |s, t| index_at(s, t) != 0) else {
+                let Some((s, t, push)) = placed.sample(
+                    card,
+                    x,
+                    y,
+                    |s, t| index_at(s, t) != 0,
+                    |s, t| placed.under_shows(atlas, s, t),
+                ) else {
                     continue;
                 };
                 let mut index = index_at(s, t);
@@ -1144,7 +1183,7 @@ mod tests {
                         let on = on && a * (2 * s + 1) * scale + b * (2 * t + 1) * scale + c >= 0;
                         let expected = on.then_some((s as u32, t as u32));
                         assert_eq!(
-                            p.sample(card, x, y, |_, _| true).map(|(s, t, _)| (s, t)),
+                            p.sample(card, x, y, |_, _| true, |_, _| false).map(|(s, t, _)| (s, t)),
                             expected,
                             "seed {seed} ({x}, {y})"
                         );
@@ -1171,7 +1210,10 @@ mod tests {
                 let card = &owned.cards[n.card];
                 for y in n.top..n.bottom {
                     for x in n.left..n.right {
-                        let (a, b) = (n.sample(card, x, y, |_, _| true), f.sample(card, x, y, |_, _| true));
+                        let (a, b) = (
+                            n.sample(card, x, y, |_, _| true, |_, _| false),
+                            f.sample(card, x, y, |_, _| true, |_, _| false),
+                        );
                         checked += 1;
                         if a.map(|(s, t, _)| (s, t)) != b.map(|(s, t, _)| (s, t)) {
                             apart += 1;
@@ -1279,12 +1321,27 @@ pub(crate) mod random {
     }
 
     /// `count` cards in a `width`×`height` viewport, in columns in the game's order, some blended
-    /// The same with its folded cards and every third other on sloped ground, which take the margin past their edges
+    /// The same with its folded cards and every third other on sloped ground, which take the margin past their edges,
+    /// and every other of those an overlay on the ground of the card before it, a few sprite pixels apart
     pub fn ground_scene(seed: u64, width: u32, height: u32, count: usize) -> Owned {
         let mut owned = scene(seed, width, height, count);
-        for (n, card) in owned.cards.iter_mut().enumerate() {
+        let mut rng = Rng::new(seed ^ 0x5eed);
+        let scale = owned.sprite_scale as i32;
+        for n in 0..owned.cards.len() {
+            let card = owned.cards[n];
             if card.fold != [0; 3] || n % 3 == 0 {
-                card.flags |= CARD_GROUND;
+                owned.cards[n].flags |= CARD_GROUND;
+                if n > 0 && rng.below(2) == 0 {
+                    let ground = owned.cards[n - 1];
+                    owned.cards[n].under = crate::geometry::Under {
+                        atlas_x: ground.atlas_x,
+                        atlas_y: ground.atlas_y,
+                        width: ground.width,
+                        height: ground.height,
+                        view_x: (rng.below(9) as i32 - 4) * scale,
+                        view_y: (rng.below(9) as i32 - 4) * scale,
+                    };
+                }
             }
         }
         owned
@@ -1344,6 +1401,7 @@ pub(crate) mod random {
                 remap: 0,
                 remap_size: 0,
                 fold: [0; 3],
+                under: Default::default(),
             };
             // Some halves of folded ground tiles, with the fold across the sprite
             if rng.below(4) == 0 {

@@ -17,9 +17,13 @@ struct Placed {
     push_y: i32,
     atlas_origin: u32, // the sprite's top-left, as an index into the atlas
     size: u32,         // width | height << 16
-    column: u32,       // the column + 1 | BLENDED | BLEND_SOURCE | NARROW | GROUND
+    column: u32,       // the column + 1 | BLENDED | BLEND_SOURCE | NARROW | GROUND | SURFACE | UNDER
     remap: u32,
     remap_size: u32,
+    under_origin: u32, // an overlay's tile's ground sprite (reference.rs `Placed::under_origin`)
+    under_size: u32,
+    under_x: i32,
+    under_y: i32,
 }
 
 struct Params {
@@ -39,6 +43,7 @@ const BLEND_SOURCE: u32 = 0x20000u;
 const NARROW: u32 = 0x40000u;
 const GROUND: u32 = 0x80000u;
 const SURFACE: u32 = 0x100000u;
+const UNDER: u32 = 0x200000u;
 const VEIL_MARGIN: i32 = 256; // reference.rs VEIL_MARGIN
 const OFF: vec2<i32> = vec2<i32>(-1, -1);
 
@@ -196,29 +201,43 @@ fn sample64(size: u32, u: i64, v: i64, w: i64) -> vec4<i32> {
     return vec4<i32>(s.x, t.x, s.y, t.y);
 }
 
-// Whether a ground card's sprite pixel is on it and shows anything
-fn shows(card: Placed, s: i32, t: i32) -> bool {
+// Whether a ground card's sprite pixel is on it
+fn inside(card: Placed, s: i32, t: i32) -> bool {
     if s < 0 || t < 0 || s >= i32(card.size & 0xFFFFu) || t >= i32(card.size >> 16u) {
         return false;
     }
     if (card.column & NARROW) != 0u {
-        if i32(card.fold[0]) * s + i32(card.fold[1]) * t + i32(card.fold[2]) < 0 {
-            return false;
-        }
-    } else if card.fold[0] * i64(s) + card.fold[1] * i64(t) + card.fold[2] < 0li {
+        return i32(card.fold[0]) * s + i32(card.fold[1]) * t + i32(card.fold[2]) >= 0;
+    }
+    return card.fold[0] * i64(s) + card.fold[1] * i64(t) + card.fold[2] >= 0li;
+}
+
+// Whether a ground card's sprite pixel is on it and shows anything
+fn shows(card: Placed, s: i32, t: i32) -> bool {
+    return inside(card, s, t) && atlas_index(card.atlas_origin + u32(t) * ATLAS_SIZE + u32(s)) != 0u;
+}
+
+// Whether an overlay's tile's ground shows anything at its sprite pixel (reference.rs `Placed::under_shows`)
+fn under_shows(card: Placed, s: i32, t: i32) -> bool {
+    let gs = s + card.under_x;
+    let gt = t + card.under_y;
+    if gs < 0 || gt < 0 || gs >= i32(card.under_size & 0xFFFFu) || gt >= i32(card.under_size >> 16u) {
         return false;
     }
-    return atlas_index(card.atlas_origin + u32(t) * ATLAS_SIZE + u32(s)) != 0u;
+    return atlas_index(card.under_origin + u32(gt) * ATLAS_SIZE + u32(gs)) != 0u;
 }
 
 // The ground's sprite pixel sampled (`sample32`/`sample64`) if it shows, else the first beside it within the margin
-// that does, or OFF
+// that does, or OFF; but an overlay's that shows nothing over its tile's ground is a hole in it, OFF
 fn pick(card: Placed, c: vec4<i32>) -> vec2<i32> {
     if c.x == -2 {
         return OFF;
     }
     if shows(card, c.x, c.y) {
         return c.xy;
+    }
+    if (card.column & UNDER) != 0u && inside(card, c.x, c.y) && under_shows(card, c.x, c.y) {
+        return OFF;
     }
     if c.z != 0 && shows(card, c.x + c.z, c.y) {
         return vec2<i32>(c.x + c.z, c.y);
