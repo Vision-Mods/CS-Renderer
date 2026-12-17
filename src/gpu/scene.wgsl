@@ -236,18 +236,9 @@ fn parity(card: Placed, x: i32, y: i32, s: i32, t: i32) -> bool {
     return ((s + t + x + y + odd) & 1) == 0;
 }
 
-// A dithered overlay's sprite pixel beside on pixel (x, y)'s parity: 1 where it shows, 2 a hole in it, else 0
-fn beside_on_parity(card: Placed, x: i32, y: i32, st: vec2<i32>) -> i32 {
-    if !parity(card, x, y, st.x, st.y) {
-        return 0;
-    }
-    if shows(card, st.x, st.y) {
-        return 1;
-    }
-    if on_tile(card, st.x, st.y) {
-        return 2;
-    }
-    return 0;
+// Whether a dithered overlay's sprite pixel has one beside it that shows: solid there, where parity shows nothing
+fn solid(card: Placed, s: i32, t: i32) -> bool {
+    return shows(card, s + 1, t) || shows(card, s - 1, t) || shows(card, s, t + 1) || shows(card, s, t - 1);
 }
 
 // For a dithered overlay's sprite pixel c at (U, V, W) / W: the way to the nearer neighbour along each axis (1 just
@@ -285,47 +276,45 @@ fn pick(card: Placed, c: vec4<i32>, x: i32, y: i32, ways: vec3<i32>) -> vec2<i32
     if (card.column & UNDER) != 0u && inside(card, c.x, c.y) && under_shows(card, c.x, c.y) {
         return OFF;
     }
-    if (card.column & DITHER) != 0u {
-        // Those on the pixel's parity first, one across and one along too (reference.rs `Placed::sample`)
-        var at: array<vec2<i32>, 5>;
-        var n = 0;
-        if c.z != 0 {
-            at[n] = vec2<i32>(c.x + c.z, c.y);
-            n++;
+    let dither = (card.column & DITHER) != 0u;
+    if dither {
+        // Those on the pixel's parity (reference.rs `Placed::sample`): across and along where the sprite pixel there is
+        // on it, else beside, the margin's way then towards the nearer edge; their holes are holes
+        if c.z == 0 && c.w == 0 {
+            return OFF;
         }
-        if c.w != 0 {
-            at[n] = vec2<i32>(c.x, c.y + c.w);
-            n++;
-        }
-        if c.z != 0 && c.w != 0 {
-            at[n] = vec2<i32>(c.x + c.z, c.y + c.w);
-            n++;
-        }
-        if c.z != 0 && c.w == 0 {
-            at[n] = vec2<i32>(c.x + c.z, c.y + ways.y);
-            n++;
-        }
-        if c.w != 0 && c.z == 0 {
-            at[n] = vec2<i32>(c.x + ways.x, c.y + c.w);
-            n++;
+        let ms = select(ways.x, c.z, c.z != 0);
+        let mt = select(ways.y, c.w, c.w != 0);
+        var at: array<vec2<i32>, 2>;
+        var n = 1;
+        if parity(card, x, y, c.x, c.y) {
+            at[0] = vec2<i32>(c.x + ms, c.y + mt);
+        } else if c.z != 0 {
+            at[0] = vec2<i32>(c.x + ms, c.y);
+            at[1] = vec2<i32>(c.x, c.y + mt);
+            n = 2;
+        } else {
+            at[0] = vec2<i32>(c.x, c.y + mt);
+            at[1] = vec2<i32>(c.x + ms, c.y);
+            n = 2;
         }
         for (var i = 0; i < n; i++) {
-            let found = beside_on_parity(card, x, y, at[i]);
-            if found == 1 {
+            if shows(card, at[i].x, at[i].y) {
                 return at[i];
             }
-            if found == 2 {
+            if on_tile(card, at[i].x, at[i].y) {
                 return OFF;
             }
         }
     }
-    if c.z != 0 && shows(card, c.x + c.z, c.y) {
+    // Else the first beside that shows; on a dithered overlay only where it is solid
+    if c.z != 0 && shows(card, c.x + c.z, c.y) && (!dither || solid(card, c.x + c.z, c.y)) {
         return vec2<i32>(c.x + c.z, c.y);
     }
-    if c.w != 0 && shows(card, c.x, c.y + c.w) {
+    if c.w != 0 && shows(card, c.x, c.y + c.w) && (!dither || solid(card, c.x, c.y + c.w)) {
         return vec2<i32>(c.x, c.y + c.w);
     }
-    if c.z != 0 && c.w != 0 && shows(card, c.x + c.z, c.y + c.w) {
+    if c.z != 0 && c.w != 0 && shows(card, c.x + c.z, c.y + c.w) && (!dither || solid(card, c.x + c.z, c.y + c.w)) {
         return vec2<i32>(c.x + c.z, c.y + c.w);
     }
     return OFF;

@@ -1261,6 +1261,29 @@ mod tests {
     }
 
     #[test]
+    fn dithering_holds_where_tiles_meet() {
+        // A checkerboard over every tile, as half-snow tiles: through the swing, where tiles and columns meet too, no
+        // pixel of the checkerboard's holes at rest shows it (which crawled along the tiles' edges) and hardly any of
+        // the rest misses it (single pixels where tiles' corners and columns meet)
+        let tiles = hills(&[OVERLAY_IMAGE]);
+        let mut parity = None;
+        swing(&tiles, 0, |pixels, time| {
+            let on = |i: usize| (i % 320 + i / 320) % 2;
+            let parity = *parity.get_or_insert_with(|| on(pixels.iter().position(|&index| index == 7).unwrap()));
+            let (mut doubled, mut missed) = (0, 0);
+            for (i, &index) in pixels.iter().enumerate() {
+                match (on(i) == parity, index == 7) {
+                    (false, true) => doubled += 1,
+                    (true, false) => missed += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(doubled, 0, "{time} s into the swing");
+            assert!(missed < 100, "{time} s into the swing: {missed} missed");
+        });
+    }
+
+    #[test]
     fn patchy_dithering_holds_through_a_swing() {
         // As the game's part-snow: a dithered overlay over part of its tile, so cropped apart from its ground, which
         // the tile's cliff before it isn't

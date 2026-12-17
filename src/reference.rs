@@ -225,15 +225,18 @@ impl Placed {
         let on_tile =
             |s: i64, t: i64| inside(s, t) && (self.under_size == 0 || shows(s as u32, t as u32) || under(s, t));
         if self.edge_shift == 0 {
+            if w <= 0 {
+                return None;
+            }
             // Off the ground: just the sprite pixel there
-            if w <= 0 || u < 0 || v < 0 {
+            if u < 0 || v < 0 {
                 return None;
             }
             let (s, t) = (u / w, v / w);
             if !inside(s, t) {
                 return None;
             }
-            let (s, t, _) = match on_tile(s, t) {
+            let (s, t, _) = match self.dither != 0 && on_tile(s, t) {
                 true => self.snap(x, y, s, t, u, v, w, on_tile),
                 false => (s, t, false),
             };
@@ -261,7 +264,7 @@ impl Placed {
         let ((s, ds), (t, dt)) = (cell(u), cell(v));
         let on = |s: i64, t: i64| inside(s, t) && shows(s as u32, t as u32);
         // On its tile, snapped; past it, the margin
-        let (s, t, ds, dt) = match on_tile(s, t) {
+        let (s, t, ds, dt) = match self.dither != 0 && on_tile(s, t) {
             true => match self.snap(x, y, s, t, u, v, w, on_tile) {
                 (s, t, true) => (s, t, 0, 0),
                 _ => (s, t, ds, dt),
@@ -274,25 +277,28 @@ impl Placed {
         if self.under_size != 0 && inside(s, t) && under(s, t) {
             return None;
         }
-        let beside = [
-            (ds != 0, (s + ds, t)),
-            (dt != 0, (s, t + dt)),
-            (ds != 0 && dt != 0, (s + ds, t + dt)),
-        ];
-        let beside = beside.into_iter().filter(|&(near, _)| near).map(|(_, at)| at);
-        // On a dithered overlay, those on the pixel's parity first (`snap`), whose holes are holes: one across and one
-        // along too, towards the nearer edge, where the margin crosses only one way. Where the margin of one card meets
-        // another's own pixels (where columns or tiles meet) each holds the checkerboard; the rest only where none of
-        // those is on the tile (its corners).
+        // On a dithered overlay, those on the pixel's parity (`snap`): across and along where the sprite pixel there is
+        // on it, else beside, the margin's way then towards the nearer edge; their holes are holes. Where one card's
+        // margin meets another's own pixels (where tiles and columns meet) each holds the checkerboard. Else only where
+        // the overlay is solid, where parity shows nothing (as full snow at a tile's corners).
+        let solid = |s: i64, t: i64| {
+            [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .iter()
+                .any(|&(a, b)| on(s + a, t + b))
+        };
         if self.dither != 0 {
+            if ds == 0 && dt == 0 {
+                return None;
+            }
             let toward = |a: i64, q: i64| if a >= 0 && 2 * (a - q * w) < w { -1 } else { 1 };
-            let (ms, mt) = (toward(u, s), toward(v, t));
-            let across = [
-                (ds != 0 && dt == 0, (s + ds, t + mt)),
-                (dt != 0 && ds == 0, (s + ms, t + dt)),
-            ];
-            let across = across.into_iter().filter(|&(near, _)| near).map(|(_, at)| at);
-            for (s, t) in beside.clone().chain(across).filter(|&(s, t)| self.parity(x, y, s, t)) {
+            let ms = if ds != 0 { ds } else { toward(u, s) };
+            let mt = if dt != 0 { dt } else { toward(v, t) };
+            let moves: &[(i64, i64)] = match (self.parity(x, y, s, t), ds != 0) {
+                (true, _) => &[(ms, mt)],
+                (false, true) => &[(ms, 0), (0, mt)],
+                (false, false) => &[(0, mt), (ms, 0)],
+            };
+            for (s, t) in moves.iter().map(|(ms, mt)| (s + ms, t + mt)) {
                 if on(s, t) {
                     return Some(self.at(s as i32, t as i32));
                 }
@@ -301,7 +307,15 @@ impl Placed {
                 }
             }
         }
-        let (s, t) = beside.into_iter().find(|&(s, t)| on(s, t))?;
+        let (s, t) = [
+            (ds != 0, (s + ds, t)),
+            (dt != 0, (s, t + dt)),
+            (ds != 0 && dt != 0, (s + ds, t + dt)),
+        ]
+        .into_iter()
+        .filter(|&(near, _)| near)
+        .map(|(_, at)| at)
+        .find(|&(s, t)| on(s, t) && (self.dither == 0 || solid(s, t)))?;
         Some(self.at(s as i32, t as i32))
     }
 
@@ -329,7 +343,8 @@ impl Placed {
         // paint column) ends that way
         let way = |a: i64, q: i64| {
             let r = a - q * w;
-            if 2 * r < w { (-1, r) } else { (1, w - r) }
+            let near = 2 * r < w;
+            (if a >= 0 && near { -1 } else { 1 }, if near { r } else { w - r })
         };
         let ((ms, cost_s), (mt, cost_t)) = (way(u, s), way(v, t));
         let moves = match cost_s <= cost_t {
