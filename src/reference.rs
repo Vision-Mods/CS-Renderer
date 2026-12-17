@@ -15,7 +15,7 @@ use crate::atlas::ATLAS_SIZE;
 use crate::camera::Eye;
 use crate::geometry::{
     BLEND_SOURCE as CARD_BLEND_SOURCE, BLENDED as CARD_BLENDED, COLUMN_SHIFT as CARD_COLUMN_SHIFT, Card,
-    GROUND as CARD_GROUND, SURFACE as CARD_SURFACE,
+    GROUND as CARD_GROUND, OVERLAY as CARD_OVERLAY, SURFACE as CARD_SURFACE,
 };
 use std::thread;
 
@@ -177,6 +177,8 @@ pub(crate) struct Placed {
     pub under_origin: u32,
     pub under_size: u32,
     pub under_offset: [i32; 2],
+    /// An overlay seen a sprite pixel to a pixel (`snap`): 2 | the parity of its pixels at rest; 0 for none
+    pub dither: u32,
 }
 
 impl Placed {
@@ -214,18 +216,27 @@ impl Placed {
                 .wrapping_add(m[r + 2])
         };
         let (u, v, w) = (at(0), at(3), at(6));
+        let inside = |s: i64, t: i64| {
+            (0..i64::from(card.width)).contains(&s)
+                && (0..i64::from(card.height)).contains(&t)
+                && self.fold[0] * s + self.fold[1] * t + self.fold[2] >= 0
+        };
+        // On the card and its tile's ground, where that is known
+        let on_tile =
+            |s: i64, t: i64| inside(s, t) && (self.under_size == 0 || shows(s as u32, t as u32) || under(s, t));
         if self.edge_shift == 0 {
             // Off the ground: just the sprite pixel there
             if w <= 0 || u < 0 || v < 0 {
                 return None;
             }
             let (s, t) = (u / w, v / w);
-            if s >= i64::from(card.width) || t >= i64::from(card.height) {
+            if !inside(s, t) {
                 return None;
             }
-            if self.fold[0] * s + self.fold[1] * t + self.fold[2] < 0 {
-                return None;
-            }
+            let (s, t, _) = match on_tile(s, t) {
+                true => self.snap(x, y, s, t, u, v, w, on_tile),
+                false => (s, t, false),
+            };
             return Some(self.at(s as i32, t as i32));
         }
         let margin = w >> self.edge_shift;
@@ -248,19 +259,92 @@ impl Placed {
             (q, nudge)
         };
         let ((s, ds), (t, dt)) = (cell(u), cell(v));
-        let inside = |s: i64, t: i64| {
-            (0..i64::from(card.width)).contains(&s)
-                && (0..i64::from(card.height)).contains(&t)
-                && self.fold[0] * s + self.fold[1] * t + self.fold[2] >= 0
-        };
         let on = |s: i64, t: i64| inside(s, t) && shows(s as u32, t as u32);
-        if !on(s, t) && self.under_size != 0 && inside(s, t) && under(s, t) {
+        // On its tile, snapped; past it, the margin
+        let (s, t, ds, dt) = match on_tile(s, t) {
+            true => match self.snap(x, y, s, t, u, v, w, on_tile) {
+                (s, t, true) => (s, t, 0, 0),
+                _ => (s, t, ds, dt),
+            },
+            false => (s, t, ds, dt),
+        };
+        if on(s, t) {
+            return Some(self.at(s as i32, t as i32));
+        }
+        if self.under_size != 0 && inside(s, t) && under(s, t) {
             return None;
         }
-        let (s, t) = [(s, t), (s + ds, t), (s, t + dt), (s + ds, t + dt)]
-            .into_iter()
-            .find(|&(s, t)| on(s, t))?;
+        let beside = [
+            (ds != 0, (s + ds, t)),
+            (dt != 0, (s, t + dt)),
+            (ds != 0 && dt != 0, (s + ds, t + dt)),
+        ];
+        let beside = beside.into_iter().filter(|&(near, _)| near).map(|(_, at)| at);
+        // On a dithered overlay, those on the pixel's parity first (`snap`), whose holes are holes: one across and one
+        // along too, towards the nearer edge, where the margin crosses only one way. Where the margin of one card meets
+        // another's own pixels (where columns or tiles meet) each holds the checkerboard; the rest only where none of
+        // those is on the tile (its corners).
+        if self.dither != 0 {
+            let toward = |a: i64, q: i64| if a >= 0 && 2 * (a - q * w) < w { -1 } else { 1 };
+            let (ms, mt) = (toward(u, s), toward(v, t));
+            let across = [
+                (ds != 0 && dt == 0, (s + ds, t + mt)),
+                (dt != 0 && ds == 0, (s + ms, t + dt)),
+            ];
+            let across = across.into_iter().filter(|&(near, _)| near).map(|(_, at)| at);
+            for (s, t) in beside.clone().chain(across).filter(|&(s, t)| self.parity(x, y, s, t)) {
+                if on(s, t) {
+                    return Some(self.at(s as i32, t as i32));
+                }
+                if on_tile(s, t) {
+                    return None;
+                }
+            }
+        }
+        let (s, t) = beside.into_iter().find(|&(s, t)| on(s, t))?;
         Some(self.at(s as i32, t as i32))
+    }
+
+    /// On a dithered overlay seen a sprite pixel to a pixel (`dither`), the sprite pixel (s, t) on its tile at
+    /// (u, v) / w, or the nearest beside it on its tile (`on_tile`) whose checkerboard parity is the pixel's, as at rest, and whether
+    /// it moved. The games dither their overlays (snow, edge blends) in single pixels; leaning, pixel centres fall a
+    /// little apart across a card, so the sprite pixels sampled shift by one here and there and the dithering
+    /// shimmered. Kept to the pixels' own checkerboard it holds still, as it shows at rest.
+    #[allow(clippy::too_many_arguments)]
+    fn snap(
+        &self,
+        x: i32,
+        y: i32,
+        s: i64,
+        t: i64,
+        u: i64,
+        v: i64,
+        w: i64,
+        on_tile: impl Fn(i64, i64) -> bool,
+    ) -> (i64, i64, bool) {
+        if self.dither == 0 || self.parity(x, y, s, t) {
+            return (s, t, false);
+        }
+        // Towards the nearer edge along each axis, the nearer first; then away, where the tile or the card (cut at its
+        // paint column) ends that way
+        let way = |a: i64, q: i64| {
+            let r = a - q * w;
+            if 2 * r < w { (-1, r) } else { (1, w - r) }
+        };
+        let ((ms, cost_s), (mt, cost_t)) = (way(u, s), way(v, t));
+        let moves = match cost_s <= cost_t {
+            true => [(s + ms, t), (s, t + mt), (s - ms, t), (s, t - mt)],
+            false => [(s, t + mt), (s + ms, t), (s, t - mt), (s - ms, t)],
+        };
+        match moves.into_iter().find(|&(s, t)| on_tile(s, t)) {
+            Some((s, t)) => (s, t, true),
+            None => (s, t, false),
+        }
+    }
+
+    /// Whether sprite pixel (s, t) of a dithered overlay is on pixel (x, y)'s checkerboard parity, as at rest
+    fn parity(&self, x: i32, y: i32, s: i64, t: i64) -> bool {
+        (s + t + i64::from(x) + i64::from(y) + i64::from(self.dither)) & 1 == 0
     }
 
     // A sprite pixel with how far behind the surface it is
@@ -387,13 +471,16 @@ fn place_with(
                 0
             },
             under_origin: u32::from(card.under.atlas_y) * ATLAS_SIZE + u32::from(card.under.atlas_x),
-            under_size: if card.flags & CARD_GROUND != 0 {
-                u32::from(card.under.width) | u32::from(card.under.height) << 16
+            under_size: u32::from(card.under.width) | u32::from(card.under.height) << 16,
+            // The overlay's sprite pixels on the ground's: both are the game's sprites at one zoom, whole pixels apart
+            under_offset: [card.under.view_x, card.under.view_y].map(|d| -(i64::from(d) / sprite_scale) as i32),
+            // At rest pixel x samples sprite pixel x - n, n = ceil(view_x / view_per_pixel - 1/2)
+            dither: if card.flags & CARD_OVERLAY != 0 && view_per_pixel == scale {
+                let n = |at: f32| (f64::from(at) / view_per_pixel - 0.5).ceil() as i64;
+                2 | ((n(card.view_x) + n(card.view_y)) & 1) as u32
             } else {
                 0
             },
-            // The overlay's sprite pixels on the ground's: both are the game's sprites at one zoom, whole pixels apart
-            under_offset: [card.under.view_x, card.under.view_y].map(|d| -(i64::from(d) / sprite_scale) as i32),
         })
     };
 
@@ -1333,6 +1420,7 @@ pub(crate) mod random {
                 owned.cards[n].flags |= CARD_GROUND;
                 if n > 0 && rng.below(2) == 0 {
                     let ground = owned.cards[n - 1];
+                    owned.cards[n].flags |= CARD_OVERLAY;
                     owned.cards[n].under = crate::geometry::Under {
                         atlas_x: ground.atlas_x,
                         atlas_y: ground.atlas_y,
@@ -1424,6 +1512,10 @@ pub(crate) mod random {
             // Half the ground's, which veils tint within their column too
             if cards.len() % 2 == 0 {
                 card.flags |= CARD_SURFACE;
+            }
+            // Some dithered overlays
+            if cards.len() % 5 == 1 {
+                card.flags |= CARD_OVERLAY;
             }
             cards.push(card);
         }

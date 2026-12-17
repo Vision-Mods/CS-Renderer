@@ -412,7 +412,9 @@ fn encode_card(scene: &Scene, p: &Placed, out: &mut [u8; PLACED_SIZE]) {
         | if p.narrow { 0x40000 } else { 0 }
         | if card.flags & GROUND != 0 { 0x80000 } else { 0 }
         | if card.flags & SURFACE != 0 { 0x100000 } else { 0 }
-        | if p.under_size != 0 { 0x200000 } else { 0 };
+        | if p.under_size != 0 { 0x200000 } else { 0 }
+        | if p.dither != 0 { 0x400000 } else { 0 }
+        | if p.dither & 1 != 0 { 0x800000 } else { 0 };
     let fields = [
         p.left,
         p.top,
@@ -626,6 +628,7 @@ mod tests {
             under_origin: 0,
             under_size: 0,
             under_offset: [0; 2],
+            dither: 0,
         };
         // 2×2 tiles: one card over all, one in the last, one on the first's last pixel
         let bins = bin(&[at(0, 0, 32, 32), at(16, 16, 17, 17), at(15, 15, 16, 16)], 2, 2);

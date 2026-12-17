@@ -1287,9 +1287,17 @@ mod tests {
         // and through the swing, not filled in where pixel centres pass near its holes' edges
         let tiles = hills(&[OVERLAY_IMAGE]);
         let mut shares = Vec::new();
-        swing(&tiles, 0, |pixels, _| {
+        swing(&tiles, 0, |pixels, time| {
             let dithered = pixels.iter().filter(|&&index| index == 7).count();
             shares.push(dithered as f64 / pixels.len() as f64);
+            // Nor does it shimmer: it stays a checkerboard (where it isn't kept to the pixels' own, a few percent of it
+            // clumped, across tiles and columns as they shifted apart)
+            let clumped = pixels.windows(2).filter(|pair| pair == &[7, 7]).count();
+            let clumped = clumped as f64 / pixels.len() as f64;
+            assert!(
+                clumped < 0.003,
+                "{time} s into the swing: {clumped} of the pixels clumped"
+            );
         });
         assert!((shares[0] - 0.5).abs() < 0.02, "at rest {}", shares[0]);
         for (step, share) in shares.iter().enumerate() {

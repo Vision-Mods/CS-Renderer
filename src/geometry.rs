@@ -26,7 +26,8 @@ pub const GROUND: u32 = 0x8;
 /// An image's flag: SURFACE, but drawn over its tile's ground (an edge blend, snow, grid lines). It lies on the ground's
 /// planes, and on a sloped tile takes the margin only off its tile's ground (`Card::under`): within it the margin would
 /// fill in its holes (the edge blends' dithering) as the eye moves, but past it the overlays of neighbouring tiles part
-/// as the ground does, and the ground under them showed through as seams (in the snow).
+/// as the ground does, and the ground under them showed through as seams (in the snow). On cards too: seen a sprite
+/// pixel to a pixel, its dithering is kept to the pixels' checkerboard (`reference::Placed::snap`).
 pub const OVERLAY: u32 = 0x10;
 pub const COLUMN_SHIFT: u32 = 8;
 
@@ -282,7 +283,7 @@ impl Placer {
                 atlas_y: image.atlas_y,
                 width: image.width,
                 height: image.height,
-                flags: image.flags & !OVERLAY
+                flags: image.flags
                     | if sloped(image) && (image.flags & OVERLAY == 0 || under.width > 0) {
                         GROUND
                     } else {
@@ -311,7 +312,7 @@ impl Placer {
                     let mut put = |card| {
                         places.next().expect("a place for each card").write(card);
                     };
-                    let under = if image.flags & OVERLAY != 0 && sloped(image) {
+                    let under = if image.flags & OVERLAY != 0 && on_tile_slope(image) {
                         ground_under(all, first + n)
                     } else {
                         Under::default()

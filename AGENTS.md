@@ -48,7 +48,7 @@
 - Blended cards (water) tint their column as in 2D and leave a per-pixel veil that tints what's drawn later behind
   them (`reference::VEIL_MARGIN`), so the seabed seen from aside stays under the water.
 - Cards must stay planes in the window's space (`reference::sink`), so cards cut from one image and level ground meet
-  exactly from any eye; sloped tiles take a quarter-pixel margin (`EDGE_SHIFT`), their overlays (snow) only off the tile's ground sprite so dithering keeps its holes. Seams: `swinging_leaves_no_seams_in_the_ground`/`_in_snow`.
+  exactly from any eye; sloped tiles take a quarter-pixel margin (`EDGE_SHIFT`), their overlays (snow) only off the tile's ground sprite so dithering keeps its holes; seen 1:1, overlays keep the pixels' checkerboard parity (`Placed::snap`) so dithering doesn't shimmer. Seams: `swinging_leaves_no_seams_in_the_ground`/`_in_snow`.
 - Release builds abort on panic; entry points catch unwinds. The game calls on its main thread; the plugin calls the
   game only from within those calls. Hardened-runtime games need `disable-library-validation` to load plugins.
 - The headset ("Vision Pro") means a Mac drawing through a macOS 27 remote immersive space (CompositorServices

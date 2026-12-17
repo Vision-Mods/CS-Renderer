@@ -17,7 +17,7 @@ struct Placed {
     push_y: i32,
     atlas_origin: u32, // the sprite's top-left, as an index into the atlas
     size: u32,         // width | height << 16
-    column: u32,       // the column + 1 | BLENDED | BLEND_SOURCE | NARROW | GROUND | SURFACE | UNDER
+    column: u32,       // the column + 1 | BLENDED | BLEND_SOURCE | NARROW | GROUND | SURFACE | UNDER | DITHER...
     remap: u32,
     remap_size: u32,
     under_origin: u32, // an overlay's tile's ground sprite (reference.rs `Placed::under_origin`)
@@ -44,6 +44,8 @@ const NARROW: u32 = 0x40000u;
 const GROUND: u32 = 0x80000u;
 const SURFACE: u32 = 0x100000u;
 const UNDER: u32 = 0x200000u;
+const DITHER: u32 = 0x400000u;     // reference.rs `Placed::dither`, and its parity
+const DITHER_ODD: u32 = 0x800000u;
 const VEIL_MARGIN: i32 = 256; // reference.rs VEIL_MARGIN
 const OFF: vec2<i32> = vec2<i32>(-1, -1);
 
@@ -227,9 +229,53 @@ fn under_shows(card: Placed, s: i32, t: i32) -> bool {
     return atlas_index(card.under_origin + u32(gt) * ATLAS_SIZE + u32(gs)) != 0u;
 }
 
-// The ground's sprite pixel sampled (`sample32`/`sample64`) if it shows, else the first beside it within the margin
-// that does, or OFF; but an overlay's that shows nothing over its tile's ground is a hole in it, OFF
-fn pick(card: Placed, c: vec4<i32>) -> vec2<i32> {
+// Whether sprite pixel (s, t) of a dithered overlay is on pixel (x, y)'s checkerboard parity (reference.rs
+// `Placed::parity`)
+fn parity(card: Placed, x: i32, y: i32, s: i32, t: i32) -> bool {
+    let odd = select(0, 1, (card.column & DITHER_ODD) != 0u);
+    return ((s + t + x + y + odd) & 1) == 0;
+}
+
+// A dithered overlay's sprite pixel beside on pixel (x, y)'s parity: 1 where it shows, 2 a hole in it, else 0
+fn beside_on_parity(card: Placed, x: i32, y: i32, st: vec2<i32>) -> i32 {
+    if !parity(card, x, y, st.x, st.y) {
+        return 0;
+    }
+    if shows(card, st.x, st.y) {
+        return 1;
+    }
+    if on_tile(card, st.x, st.y) {
+        return 2;
+    }
+    return 0;
+}
+
+// For a dithered overlay's sprite pixel c at (U, V, W) / W: the way to the nearer neighbour along each axis (1 just
+// before the card) and whether across is nearer (reference.rs `Placed::snap`), narrow and wide
+fn ways32(c: vec2<i32>, u: i32, v: i32, w: i32) -> vec3<i32> {
+    let rs = u - c.x * w;
+    let rt = v - c.y * w;
+    let ms = select(1, -1, u >= 0 && 2 * rs < w);
+    let mt = select(1, -1, v >= 0 && 2 * rt < w);
+    let cost_s = select(w - rs, rs, 2 * rs < w);
+    let cost_t = select(w - rt, rt, 2 * rt < w);
+    return vec3<i32>(ms, mt, select(0, 1, cost_s <= cost_t));
+}
+
+fn ways64(c: vec2<i32>, u: i64, v: i64, w: i64) -> vec3<i32> {
+    let rs = u - i64(c.x) * w;
+    let rt = v - i64(c.y) * w;
+    let ms = select(1, -1, u >= 0li && 2li * rs < w);
+    let mt = select(1, -1, v >= 0li && 2li * rt < w);
+    let cost_s = select(w - rs, rs, 2li * rs < w);
+    let cost_t = select(w - rt, rt, 2li * rt < w);
+    return vec3<i32>(ms, mt, select(0, 1, cost_s <= cost_t));
+}
+
+// The ground's sprite pixel sampled (`sample32`/`sample64`) for pixel (x, y) if it shows, else the first beside it
+// within the margin that does, or OFF; but an overlay's that shows nothing over its tile's ground is a hole in it,
+// OFF, and on a dithered one those beside on the pixel's parity come first (reference.rs `Placed::sample`)
+fn pick(card: Placed, c: vec4<i32>, x: i32, y: i32, ways: vec3<i32>) -> vec2<i32> {
     if c.x == -2 {
         return OFF;
     }
@@ -238,6 +284,40 @@ fn pick(card: Placed, c: vec4<i32>) -> vec2<i32> {
     }
     if (card.column & UNDER) != 0u && inside(card, c.x, c.y) && under_shows(card, c.x, c.y) {
         return OFF;
+    }
+    if (card.column & DITHER) != 0u {
+        // Those on the pixel's parity first, one across and one along too (reference.rs `Placed::sample`)
+        var at: array<vec2<i32>, 5>;
+        var n = 0;
+        if c.z != 0 {
+            at[n] = vec2<i32>(c.x + c.z, c.y);
+            n++;
+        }
+        if c.w != 0 {
+            at[n] = vec2<i32>(c.x, c.y + c.w);
+            n++;
+        }
+        if c.z != 0 && c.w != 0 {
+            at[n] = vec2<i32>(c.x + c.z, c.y + c.w);
+            n++;
+        }
+        if c.z != 0 && c.w == 0 {
+            at[n] = vec2<i32>(c.x + c.z, c.y + ways.y);
+            n++;
+        }
+        if c.w != 0 && c.z == 0 {
+            at[n] = vec2<i32>(c.x + ways.x, c.y + c.w);
+            n++;
+        }
+        for (var i = 0; i < n; i++) {
+            let found = beside_on_parity(card, x, y, at[i]);
+            if found == 1 {
+                return at[i];
+            }
+            if found == 2 {
+                return OFF;
+            }
+        }
     }
     if c.z != 0 && shows(card, c.x + c.z, c.y) {
         return vec2<i32>(c.x + c.z, c.y);
@@ -249,6 +329,99 @@ fn pick(card: Placed, c: vec4<i32>) -> vec2<i32> {
         return vec2<i32>(c.x + c.z, c.y + c.w);
     }
     return OFF;
+}
+
+// On the card and its tile's ground, where that is known (reference.rs `Placed::sample`)
+fn on_tile(card: Placed, s: i32, t: i32) -> bool {
+    return inside(card, s, t) && ((card.column & UNDER) == 0u || shows(card, s, t) || under_shows(card, s, t));
+}
+
+// On a dithered overlay, the sprite pixel st on its tile, or the nearest beside it on its tile of pixel (x, y)'s
+// checkerboard parity (reference.rs `Placed::snap`); z 1 when it moved
+fn snap(card: Placed, x: i32, y: i32, st: vec2<i32>, ways: vec3<i32>) -> vec3<i32> {
+    if parity(card, x, y, st.x, st.y) {
+        return vec3<i32>(st, 0);
+    }
+    var a = vec2<i32>(st.x + ways.x, st.y);
+    var b = vec2<i32>(st.x, st.y + ways.y);
+    if ways.z == 0 {
+        let c = a;
+        a = b;
+        b = c;
+    }
+    if on_tile(card, a.x, a.y) {
+        return vec3<i32>(a, 1);
+    }
+    if on_tile(card, b.x, b.y) {
+        return vec3<i32>(b, 1);
+    }
+    let a_away = 2 * st - a;
+    let b_away = 2 * st - b;
+    if on_tile(card, a_away.x, a_away.y) {
+        return vec3<i32>(a_away, 1);
+    }
+    if on_tile(card, b_away.x, b_away.y) {
+        return vec3<i32>(b_away, 1);
+    }
+    return vec3<i32>(st, 0);
+}
+
+// Off the ground, the sprite pixel st (`plain32`/`plain64`) snapped on a dithered overlay; on it, the cell c
+// (`sample32`/`sample64`), snapped on its tile, else left to the margin
+fn snapped(card: Placed, x: i32, y: i32, st: vec2<i32>, ways: vec3<i32>) -> vec2<i32> {
+    if st.x < 0 || !on_tile(card, st.x, st.y) {
+        return st;
+    }
+    return snap(card, x, y, st, ways).xy;
+}
+
+fn snapped_cell(card: Placed, x: i32, y: i32, c: vec4<i32>, ways: vec3<i32>) -> vec4<i32> {
+    if c.x == -2 || !on_tile(card, c.x, c.y) {
+        return c;
+    }
+    let r = snap(card, x, y, c.xy, ways);
+    if r.z == 1 {
+        return vec4<i32>(r.xy, 0, 0);
+    }
+    return c;
+}
+
+// A card's sprite pixel for pixel (x, y) at its (U, V, W): on the ground and off it, narrow and wide. Only dithered
+// overlays take the ways and the snap.
+fn ground32(card: Placed, x: i32, y: i32, u: i32, v: i32, w: i32) -> vec2<i32> {
+    var c = sample32(card.size, u, v, w);
+    var ways = vec3<i32>(1, 1, 1);
+    if (card.column & DITHER) != 0u && c.x != -2 {
+        ways = ways32(c.xy, u, v, w);
+        c = snapped_cell(card, x, y, c, ways);
+    }
+    return pick(card, c, x, y, ways);
+}
+
+fn ground64(card: Placed, x: i32, y: i32, u: i64, v: i64, w: i64) -> vec2<i32> {
+    var c = sample64(card.size, u, v, w);
+    var ways = vec3<i32>(1, 1, 1);
+    if (card.column & DITHER) != 0u && c.x != -2 {
+        ways = ways64(c.xy, u, v, w);
+        c = snapped_cell(card, x, y, c, ways);
+    }
+    return pick(card, c, x, y, ways);
+}
+
+fn plain32_at(card: Placed, fold: vec3<i32>, x: i32, y: i32, u: i32, v: i32, w: i32) -> vec2<i32> {
+    let st = plain32(card.size, fold, u, v, w);
+    if (card.column & DITHER) == 0u || st.x < 0 {
+        return st;
+    }
+    return snapped(card, x, y, st, ways32(st, u, v, w));
+}
+
+fn plain64_at(card: Placed, x: i32, y: i32, u: i64, v: i64, w: i64) -> vec2<i32> {
+    let st = plain64(card.size, card.fold, u, v, w);
+    if (card.column & DITHER) == 0u || st.x < 0 {
+        return st;
+    }
+    return snapped(card, x, y, st, ways64(st, u, v, w));
 }
 
 // One pixel: the column being drawn (its last index, the column + 1, how far behind) and what the columns before
@@ -384,16 +557,16 @@ fn draw(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gro
             let dv = 2 * i32(m[3]);
             let dw = 2 * i32(m[6]);
             if ground {
-                st0 = pick(card, sample32(card.size, u, v, w));
-                st1 = pick(card, sample32(card.size, u + du, v + dv, w + dw));
-                st2 = pick(card, sample32(card.size, u + 2 * du, v + 2 * dv, w + 2 * dw));
-                st3 = pick(card, sample32(card.size, u + 3 * du, v + 3 * dv, w + 3 * dw));
+                st0 = ground32(card, x, y, u, v, w);
+                st1 = ground32(card, x + 1, y, u + du, v + dv, w + dw);
+                st2 = ground32(card, x + 2, y, u + 2 * du, v + 2 * dv, w + 2 * dw);
+                st3 = ground32(card, x + 3, y, u + 3 * du, v + 3 * dv, w + 3 * dw);
             } else {
                 let fold = vec3<i32>(i32(card.fold[0]), i32(card.fold[1]), i32(card.fold[2]));
-                st0 = plain32(card.size, fold, u, v, w);
-                st1 = plain32(card.size, fold, u + du, v + dv, w + dw);
-                st2 = plain32(card.size, fold, u + 2 * du, v + 2 * dv, w + 2 * dw);
-                st3 = plain32(card.size, fold, u + 3 * du, v + 3 * dv, w + 3 * dw);
+                st0 = plain32_at(card, fold, x, y, u, v, w);
+                st1 = plain32_at(card, fold, x + 1, y, u + du, v + dv, w + dw);
+                st2 = plain32_at(card, fold, x + 2, y, u + 2 * du, v + 2 * dv, w + 2 * dw);
+                st3 = plain32_at(card, fold, x + 3, y, u + 3 * du, v + 3 * dv, w + 3 * dw);
             }
         } else {
             let u = m[0] * i64(px) + m[1] * i64(py) + m[2];
@@ -402,16 +575,25 @@ fn draw(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gro
             let du = m[0] + m[0];
             let dv = m[3] + m[3];
             let dw = m[6] + m[6];
+            let u1 = u + du;
+            let v1 = v + dv;
+            let w1 = w + dw;
+            let u2 = u1 + du;
+            let v2 = v1 + dv;
+            let w2 = w1 + dw;
+            let u3 = u2 + du;
+            let v3 = v2 + dv;
+            let w3 = w2 + dw;
             if ground {
-                st0 = pick(card, sample64(card.size, u, v, w));
-                st1 = pick(card, sample64(card.size, u + du, v + dv, w + dw));
-                st2 = pick(card, sample64(card.size, u + du + du, v + dv + dv, w + dw + dw));
-                st3 = pick(card, sample64(card.size, u + du + du + du, v + dv + dv + dv, w + dw + dw + dw));
+                st0 = ground64(card, x, y, u, v, w);
+                st1 = ground64(card, x + 1, y, u1, v1, w1);
+                st2 = ground64(card, x + 2, y, u2, v2, w2);
+                st3 = ground64(card, x + 3, y, u3, v3, w3);
             } else {
-                st0 = plain64(card.size, card.fold, u, v, w);
-                st1 = plain64(card.size, card.fold, u + du, v + dv, w + dw);
-                st2 = plain64(card.size, card.fold, u + du + du, v + dv + dv, w + dw + dw);
-                st3 = plain64(card.size, card.fold, u + du + du + du, v + dv + dv + dv, w + dw + dw + dw);
+                st0 = plain64_at(card, x, y, u, v, w);
+                st1 = plain64_at(card, x + 1, y, u1, v1, w1);
+                st2 = plain64_at(card, x + 2, y, u2, v2, w2);
+                st3 = plain64_at(card, x + 3, y, u3, v3, w3);
             }
         }
         visit(&p0, card, x, st0);
